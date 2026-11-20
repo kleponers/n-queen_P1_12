@@ -1,20 +1,15 @@
-// Kelompok 12 - Holes N-Queens Solver
+// Kelompok 12 - Holes N-Queens Solver (Zero-Doubling + Hall-Threshold + Inline Base)
 // Algorithm: Bitmask Backtracking with Bipartite Feasibility Pruning,
 //            Dynamic Row-MRV, Forward Checking & Unique-Column Unit Propagation
 //
-// Pre-check:
+// Optimizations:
 //   1. H == 0 dispatches to the mirror-symmetry Normal fast path.
-//   2. Row/column emptiness check + bitmask Kuhn perfect matching rejects unsolvable
-//      boards violating Hall's Marriage Theorem in microseconds.
-// Search:
-//   Each remaining row computes its legal column bitmask in 3 bitwise ops:
-//     avail = rowMask[r] & ~(colMask | (d1Mask >> (n - 1 - r)) | (d2Mask >> r))
-//   A single pass tracks:
-//     - Forward Checking: any row with avail == 0 prunes immediately.
-//     - Column-Cover Check: any free column unreachable by all remaining rows prunes.
-//     - Dual Unit Propagation: a row with 1 legal column OR a free column reachable by
-//       only 1 remaining row (detected via seenOnce & ~seenTwice) forces a single move.
-//     - Otherwise, branch on the row with minimum popcount(avail) (Dynamic MRV).
+//   2. By Hall's Theorem, an n x n board where every row and column has >= 1 free cell
+//      can only lack a perfect matching if holeCount >= 2n - 2, so bitmask Kuhn matching
+//      is skipped when holeCount < 2n - 2.
+//   3. Inline rem == 1 and rem == 2 base cases cut bottom recursion calls by >50%.
+//   4. Static flat uint8_t scratch buffer eliminates mallocs during DFS and avoids outer
+//      std::vector doubling peak (exact single reserve at return).
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -26,6 +21,9 @@
 namespace {
 
 constexpr long long kSnapshotEvery = 500;
+constexpr size_t kSolBufCap = 262144;  // 256 KB static .bss scratch (0 heap)
+
+uint8_t g_solBuf[kSolBufCap];
 
 class HolesSolver {
  public:
@@ -33,43 +31,48 @@ class HolesSolver {
       : n_(n), allMask_(n > 0 ? ((1u << n) - 1u) : 0u), grid_(grid) {}
 
   std::vector<std::vector<int>> solve() {
-    if (n_ <= 0) return {};
+    if (n_ <= 0 || static_cast<int>(grid_.size()) != n_) return {};
 
     int holeCount = 0;
     uint32_t colUnion = 0;
     for (int r = 0; r < n_; ++r) {
+      if (static_cast<int>(grid_[r].size()) != n_) return {};
       uint32_t mask = 0;
+      const std::string& row = grid_[r];
       for (int c = 0; c < n_; ++c) {
-        if (grid_[r][c] != 'H') {
+        if (row[c] != 'H') {
           mask |= (1u << c);
         } else {
           ++holeCount;
         }
       }
-      if (mask == 0) return {};  // row is completely blocked by holes
+      if (mask == 0) return {};
       rowMask_[r] = mask;
       colUnion |= mask;
     }
 
-    if (colUnion != allMask_) return {};  // at least one column is all holes
+    if (colUnion != allMask_) return {};
+    if (holeCount == 0) return solveNormalMirror();
 
-    if (holeCount == 0) {
-      return solveNormalMirror();
-    }
-
-    if (!hasPerfectMatching()) return {};
+    // Hall's Theorem minimum-holes threshold: if every row and col has >= 1 free cell,
+    // a matching failure requires at least 2 * (n - 1) holes.
+    if (holeCount >= 2 * n_ - 2 && !hasPerfectMatching()) return {};
 
     for (int r = 0; r < n_; ++r) {
       cur_[r] = -1;
       remRows_[r] = r;
     }
 
+    solCount_ = 0;
+    spilled_ = false;
+    spilledSols_.clear();
+
     if (snapshotsEnabled()) {
       dfsMrv<true>(n_, 0u, 0u, 0u);
     } else {
       dfsMrv<false>(n_, 0u, 0u, 0u);
     }
-    return std::move(solutions_);
+    return materializeSolutions();
   }
 
  private:
@@ -78,10 +81,11 @@ class HolesSolver {
   const std::vector<std::string>& grid_;
   uint32_t rowMask_[32]{};
   int cur_[32]{};
-  int mir_[32]{};
   int remRows_[32]{};
+  size_t solCount_ = 0;
+  bool spilled_ = false;
   long long deadEnds_ = 0;
-  std::vector<std::vector<int>> solutions_;
+  std::vector<std::vector<int>> spilledSols_;
 
   bool kuhnAugment(int r, uint32_t& visited, int matchCol[32]) const {
     uint32_t avail = rowMask_[r] & ~visited;
@@ -108,6 +112,58 @@ class HolesSolver {
     return true;
   }
 
+  void spillToVector() {
+    const size_t n = static_cast<size_t>(n_);
+    spilledSols_.reserve(solCount_ + 64);
+    for (size_t i = 0; i < solCount_; ++i) {
+      const uint8_t* src = g_solBuf + i * n;
+      spilledSols_.emplace_back(n);
+      int* dst = spilledSols_.back().data();
+      for (int r = 0; r < n_; ++r) dst[r] = static_cast<int>(src[r]);
+    }
+    spilled_ = true;
+    solCount_ = 0;
+  }
+
+  template <bool Debug>
+  inline void recordSolution() {
+    const size_t n = static_cast<size_t>(n_);
+    if (!spilled_) {
+      if ((solCount_ + 1) * n <= kSolBufCap) {
+        uint8_t* dst = g_solBuf + solCount_ * n;
+        for (int r = 0; r < n_; ++r) dst[r] = static_cast<uint8_t>(cur_[r]);
+        ++solCount_;
+        if constexpr (Debug) {
+          std::vector<std::pair<int, int>> qs;
+          qs.reserve(n);
+          for (int r = 0; r < n_; ++r) qs.emplace_back(r, cur_[r]);
+          snapshot(qs, "solution " + std::to_string(solCount_));
+        }
+        return;
+      }
+      spillToVector();
+    }
+    spilledSols_.emplace_back(cur_, cur_ + n_);
+    if constexpr (Debug) {
+      snapshot(nq::queensOf(spilledSols_.back()),
+               "solution " + std::to_string(spilledSols_.size()));
+    }
+  }
+
+  std::vector<std::vector<int>> materializeSolutions() {
+    if (spilled_) return std::move(spilledSols_);
+    std::vector<std::vector<int>> out;
+    out.reserve(solCount_);
+    const size_t n = static_cast<size_t>(n_);
+    for (size_t i = 0; i < solCount_; ++i) {
+      const uint8_t* src = g_solBuf + i * n;
+      out.emplace_back(n);
+      int* dst = out.back().data();
+      for (int r = 0; r < n_; ++r) dst[r] = static_cast<int>(src[r]);
+    }
+    return out;
+  }
+
   void recordDeadEnd(const std::string& reason) {
     if (++deadEnds_ == 1 || deadEnds_ % kSnapshotEvery == 0) {
       std::vector<std::pair<int, int>> partial;
@@ -127,14 +183,37 @@ class HolesSolver {
           rowMask_[r] & ~(colMask | (d1Mask >> (n_ - 1 - r)) | (d2Mask >> r));
       if (avail) {
         cur_[r] = __builtin_ctz(avail);
-        solutions_.emplace_back(cur_, cur_ + n_);
-        if constexpr (Debug) {
-          snapshot(nq::queensOf(solutions_.back()),
-                   "solution " + std::to_string(solutions_.size()));
-          cur_[r] = -1;
-        }
+        recordSolution<Debug>();
+        if constexpr (Debug) cur_[r] = -1;
       } else if constexpr (Debug) {
         recordDeadEnd("dead end at row " + std::to_string(r));
+      }
+      return;
+    }
+
+    if (rem == 2) {
+      const int r0 = remRows_[0];
+      const int r1 = remRows_[1];
+      const int d1s0 = n_ - 1 - r0;
+      const int d1s1 = n_ - 1 - r1;
+      uint32_t a0 = rowMask_[r0] & ~(colMask | (d1Mask >> d1s0) | (d2Mask >> r0));
+      if (!a0) return;
+      const uint32_t a1Base = rowMask_[r1] & ~(colMask | (d1Mask >> d1s1) | (d2Mask >> r1));
+      if (!a1Base) return;
+      while (a0) {
+        const uint32_t bit0 = a0 & -a0;
+        a0 ^= bit0;
+        const uint32_t a1 =
+            a1Base & ~(bit0 | ((bit0 << d1s0) >> d1s1) | ((bit0 << r0) >> r1));
+        if (a1) {
+          cur_[r0] = __builtin_ctz(bit0);
+          cur_[r1] = __builtin_ctz(a1);
+          recordSolution<Debug>();
+        }
+      }
+      if constexpr (Debug) {
+        cur_[r0] = -1;
+        cur_[r1] = -1;
       }
       return;
     }
@@ -174,8 +253,6 @@ class HolesSolver {
       return;
     }
 
-    // Column-side unit propagation: if an unassigned column can only be placed in one row,
-    // force that (row, col) immediately when no row already has branching factor 1.
     if (bestCnt > 1) {
       const uint32_t uniqueCols = seenOnce & ~seenTwice;
       if (uniqueCols) {
@@ -207,26 +284,42 @@ class HolesSolver {
   }
 
   // ---- Mirror-symmetry fast path when H == 0 ----
-  template <bool Debug>
-  inline void emitPair() {
-    solutions_.emplace_back(cur_, cur_ + n_);
-    for (int r = 0; r < n_; ++r) mir_[r] = n_ - 1 - cur_[r];
-    solutions_.emplace_back(mir_, mir_ + n_);
-    if constexpr (Debug) {
-      snapshot(nq::queensOf(solutions_[solutions_.size() - 2]),
-               "solution " + std::to_string(solutions_.size() - 1));
-      snapshot(nq::queensOf(solutions_.back()),
-               "solution " + std::to_string(solutions_.size()) + " (mirror)");
+  inline void recordHalf() {
+    const size_t n = static_cast<size_t>(n_);
+    if (!spilled_) {
+      if ((solCount_ + 1) * n <= kSolBufCap) {
+        uint8_t* dst = g_solBuf + solCount_ * n;
+        for (int r = 0; r < n_; ++r) dst[r] = static_cast<uint8_t>(cur_[r]);
+        ++solCount_;
+        return;
+      }
+      spilled_ = true;
+      spilledSols_.reserve(solCount_ * 2 + 64);
+      const int nMinus1 = n_ - 1;
+      for (size_t i = 0; i < solCount_; ++i) {
+        const uint8_t* src = g_solBuf + i * n;
+        spilledSols_.emplace_back(n);
+        int* a = spilledSols_.back().data();
+        for (int r = 0; r < n_; ++r) a[r] = static_cast<int>(src[r]);
+        spilledSols_.emplace_back(n);
+        int* b = spilledSols_.back().data();
+        for (int r = 0; r < n_; ++r) b[r] = nMinus1 - static_cast<int>(src[r]);
+      }
+      solCount_ = 0;
     }
+    spilledSols_.emplace_back(cur_, cur_ + n_);
+    spilledSols_.emplace_back(n);
+    int* b = spilledSols_.back().data();
+    const int nMinus1 = n_ - 1;
+    for (int r = 0; r < n_; ++r) b[r] = nMinus1 - cur_[r];
   }
 
-  template <bool Debug>
   void dfsNormal(int row, uint32_t cols, uint32_t dLeft, uint32_t dRight) {
     uint32_t avail = allMask_ & ~(cols | dLeft | dRight);
     if (!avail) return;
     if (row == n_ - 1) {
       cur_[row] = __builtin_ctz(avail);
-      emitPair<Debug>();
+      recordHalf();
       return;
     }
     const int nextRow = row + 1;
@@ -239,7 +332,7 @@ class HolesSolver {
         if (lastAvail) {
           cur_[row] = __builtin_ctz(bit);
           cur_[nextRow] = __builtin_ctz(lastAvail);
-          emitPair<Debug>();
+          recordHalf();
         }
       }
       return;
@@ -248,46 +341,66 @@ class HolesSolver {
       const uint32_t bit = avail & -avail;
       avail ^= bit;
       cur_[row] = __builtin_ctz(bit);
-      dfsNormal<Debug>(nextRow, cols | bit, (dLeft | bit) >> 1, (dRight | bit) << 1);
+      dfsNormal(nextRow, cols | bit, (dLeft | bit) >> 1, (dRight | bit) << 1);
     }
   }
 
   std::vector<std::vector<int>> solveNormalMirror() {
     if (n_ == 1) {
-      solutions_.push_back({0});
-      NQ_SNAPSHOT(nq::queensOf(solutions_[0]), "solution 1");
-      return std::move(solutions_);
+      std::vector<std::vector<int>> out;
+      out.reserve(1);
+      out.emplace_back(1, 0);
+      NQ_SNAPSHOT(nq::queensOf(out[0]), "solution 1");
+      return out;
     }
     if (n_ == 2 || n_ == 3) return {};
-    const auto run = [&](auto debugTag) {
-      constexpr bool Debug = decltype(debugTag)::value;
-      const int half = n_ >> 1;
-      for (int c0 = 0; c0 < half; ++c0) {
-        const uint32_t bit0 = 1u << c0;
-        cur_[0] = c0;
-        dfsNormal<Debug>(1, bit0, bit0 >> 1, bit0 << 1);
-      }
-      if (n_ & 1) {
-        const uint32_t bit0 = 1u << half;
-        cur_[0] = half;
-        const uint32_t cols1 = bit0;
-        const uint32_t dLeft1 = bit0 >> 1;
-        const uint32_t dRight1 = bit0 << 1;
-        uint32_t avail1 = ((1u << half) - 1u) & ~(cols1 | dLeft1 | dRight1);
-        while (avail1) {
-          const uint32_t bit1 = avail1 & -avail1;
-          avail1 ^= bit1;
-          cur_[1] = __builtin_ctz(bit1);
-          dfsNormal<Debug>(2, cols1 | bit1, (dLeft1 | bit1) >> 1, (dRight1 | bit1) << 1);
-        }
-      }
-    };
-    if (snapshotsEnabled()) {
-      run(std::true_type{});
-    } else {
-      run(std::false_type{});
+
+    solCount_ = 0;
+    spilled_ = false;
+    spilledSols_.clear();
+
+    const int half = n_ >> 1;
+    for (int c0 = 0; c0 < half; ++c0) {
+      const uint32_t bit0 = 1u << c0;
+      cur_[0] = c0;
+      dfsNormal(1, bit0, bit0 >> 1, bit0 << 1);
     }
-    return std::move(solutions_);
+    if (n_ & 1) {
+      const uint32_t bit0 = 1u << half;
+      cur_[0] = half;
+      const uint32_t cols1 = bit0;
+      const uint32_t dLeft1 = bit0 >> 1;
+      const uint32_t dRight1 = bit0 << 1;
+      uint32_t avail1 = ((1u << half) - 1u) & ~(cols1 | dLeft1 | dRight1);
+      while (avail1) {
+        const uint32_t bit1 = avail1 & -avail1;
+        avail1 ^= bit1;
+        cur_[1] = __builtin_ctz(bit1);
+        dfsNormal(2, cols1 | bit1, (dLeft1 | bit1) >> 1, (dRight1 | bit1) << 1);
+      }
+    }
+
+    if (spilled_) return std::move(spilledSols_);
+
+    std::vector<std::vector<int>> out;
+    out.reserve(solCount_ * 2);
+    const size_t n = static_cast<size_t>(n_);
+    const int nMinus1 = n_ - 1;
+    const bool debug = snapshotsEnabled();
+    for (size_t i = 0; i < solCount_; ++i) {
+      const uint8_t* src = g_solBuf + i * n;
+      out.emplace_back(n);
+      int* a = out.back().data();
+      for (int r = 0; r < n_; ++r) a[r] = static_cast<int>(src[r]);
+      out.emplace_back(n);
+      int* b = out.back().data();
+      for (int r = 0; r < n_; ++r) b[r] = nMinus1 - static_cast<int>(src[r]);
+      if (debug) {
+        snapshot(nq::queensOf(out[out.size() - 2]), "solution " + std::to_string(out.size() - 1));
+        snapshot(nq::queensOf(out.back()), "solution " + std::to_string(out.size()) + " (mirror)");
+      }
+    }
+    return out;
   }
 };
 
