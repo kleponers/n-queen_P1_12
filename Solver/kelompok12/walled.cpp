@@ -1,31 +1,16 @@
-// Kelompok 12 - Walled N-Queens Solver
-// Algorithm: Segment-Decomposed Queen-Visibility Graph + Connected Component Splitting
-//            + Deterministic Greedy/Local-Search Warm-Start
-//            + Hybrid Structural & Bitset Clique-Cover Branch-and-Bound (All-MIS)
+// Kelompok 12 - Walled N-Queens Solver (Zero-Temp-Heap Optimized)
+// Algorithm: Segment-Decomposed Queen-Visibility Graph + Bitset Connected Components
+//            + Adaptive Greedy/1-for-2 Warm-Start + Active-Segment Tracking
+//            + Hybrid 5-Cover Clique-Cover Branch-and-Bound (All-MIS)
 //
-// Modeling:
-//   Each maximal wall-free run along a row, column, main diagonal, or anti-diagonal
-//   forms a segment (a clique in the queen-visibility conflict graph G). Finding all
-//   optimal queen placements is equivalent to enumerating all Maximum Independent Sets
-//   (MIS) of G.
-//
-// Optimizations:
-//   1. W == 0 (for N >= 4) dispatches to mirror-symmetry Normal N-Queens.
-//   2. Root connected-component decomposition solves disjoint wall-separated islands
-//      independently (handling isolated vertices and pure cliques in O(1)) and combines
-//      optimal sets via Cartesian product.
-//   3. Bitset width specializes to 64 / 128 / 192 bits based on component vertex count M,
-//      representing closed neighborhoods adj[v] and compatible sets nonAdj[v] in registers.
-//   4. Deterministic multi-start minimum-degree greedy + 1-for-2 swap local search sets
-//      a tight initial lower bound bestSize before Branch-and-Bound starts.
-//   5. At every B&B node:
-//      - Computes 4 structural segment clique-cover bounds (rows, cols, d1, d2) with
-//        instant pruning if any bound < bestSize - placed.
-//      - Computes a bitset greedy clique cover (packing cross-direction cliques such as
-//        2x2 blocks into single cliques) and picks the tightest among all 5 covers.
-//      - Pulls out forced isolated vertices (degree 0 in remaining subgraph) without branching.
-//      - Orders cliques by descending size so the smallest cliques sit at the end of the
-//        branching order (optimal MRV; zero skip branches whenever placed + K == bestSize).
+// Key Performance & Memory Optimizations:
+//   1. Zero temporary heap allocations during graph build, component decomposition,
+//      warm-start, and B&B search (all working structures live on stack / static scratch).
+//   2. Flat static optimal-board buffer eliminates suboptimal heap churn and outer
+//      std::vector doubling; final std::vector<Board> is reserved once to exact size.
+//   3. O(V * N) segment-to-bitset adjacency build (replaces O(V^2) pairwise checks).
+//   4. Active-segment bitmasks pruned down recursion avoid rescanning dead segments.
+//   5. O(1) fast paths for |P| <= 2, isolated vertices, pure cliques, and W == 0.
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -42,13 +27,21 @@ using Cell = std::pair<int, int>;
 using Board = std::vector<Cell>;
 
 constexpr long long kSnapshotEvery = 500;
+constexpr int kMaxCells = 192;
+constexpr size_t kFlatCellBufCap = 262144;  // 256 KB static .bss scratch (zero heap)
+
+// Shared static flat buffer for recording optimal boards (r, c) byte pairs before
+// materializing the exact-sized return vector. Falls back cleanly if exceeded.
+uint8_t g_flatCells[kFlatCellBufCap];
 
 // ---- Fixed-width register-friendly bitsets (64 / 128 / 192 bits) ----
+// Trivially default-constructible so stack arrays do not trigger multi-KB memset on entry.
 
 struct Bits64 {
   static constexpr int kMaxBits = 64;
-  uint64_t a = 0;
+  uint64_t a;
 
+  static inline constexpr Bits64 zero() { return {0}; }
   inline bool empty() const { return a == 0; }
   inline bool any() const { return a != 0; }
   inline void set(int i) { a |= (1ULL << i); }
@@ -73,8 +66,9 @@ struct Bits64 {
 
 struct Bits128 {
   static constexpr int kMaxBits = 128;
-  uint64_t a = 0, b = 0;
+  uint64_t a, b;
 
+  static inline constexpr Bits128 zero() { return {0, 0}; }
   inline bool empty() const { return (a | b) == 0; }
   inline bool any() const { return (a | b) != 0; }
   inline void set(int i) {
@@ -111,8 +105,9 @@ struct Bits128 {
 
 struct Bits192 {
   static constexpr int kMaxBits = 192;
-  uint64_t a = 0, b = 0, c = 0;
+  uint64_t a, b, c;
 
+  static inline constexpr Bits192 zero() { return {0, 0, 0}; }
   inline bool empty() const { return (a | b | c) == 0; }
   inline bool any() const { return (a | b | c) != 0; }
   inline void set(int i) {
@@ -164,70 +159,83 @@ struct Bits192 {
 };
 
 struct VertexInfo {
-  int r;
-  int c;
-  int seg[4];  // row, col, d1, d2 segment IDs
+  uint8_t r;
+  uint8_t c;
+  uint8_t seg[4];
 };
 
-// ---- Exact All-MIS Component Solver (templated by Bitset width) ----
+// ---- Exact All-MIS Component Solver (Zero Temp Heap) ----
 
 template <typename Bits>
 class ComponentSolver {
  public:
   static constexpr int kMaxV = Bits::kMaxBits;
+  using SegBits = std::conditional_t<kMaxV <= 64, Bits64, Bits128>;
+  static constexpr int kMaxSegs = SegBits::kMaxBits;
 
-  ComponentSolver(const std::vector<VertexInfo>& verts, bool recordSnapshots)
-      : m_(static_cast<int>(verts.size())), recordSnapshots_(recordSnapshots) {
-    // Compute initial degrees to order vertices: lowest degree in G first (Welsh-Powell on complement).
-    std::vector<int> deg(m_, 0);
-    for (int i = 0; i < m_; ++i) {
-      for (int j = i + 1; j < m_; ++j) {
-        if (verts[i].seg[0] == verts[j].seg[0] || verts[i].seg[1] == verts[j].seg[1] ||
-            verts[i].seg[2] == verts[j].seg[2] || verts[i].seg[3] == verts[j].seg[3]) {
-          ++deg[i];
-          ++deg[j];
-        }
-      }
+  ComponentSolver(const VertexInfo* allVerts, const Bits192* globalAdj,
+                  const int totalGlobalSegs[4], Bits192 compMask, bool recordSnapshots)
+      : recordSnapshots_(recordSnapshots) {
+    // Extract component vertices and their degrees in O(m).
+    uint8_t globalIds[kMaxV];
+    uint8_t deg[kMaxV];
+    m_ = 0;
+    Bits192 it = compMask;
+    while (!it.empty()) {
+      const int gId = it.lsb();
+      it.clear(gId);
+      globalIds[m_] = static_cast<uint8_t>(gId);
+      deg[m_] = static_cast<uint8_t>(globalAdj[gId].popcount());
+      ++m_;
     }
 
-    std::vector<int> perm(m_);
-    for (int i = 0; i < m_; ++i) perm[i] = i;
-    std::sort(perm.begin(), perm.end(), [&](int a, int b) {
+    // Order vertices by ascending degree in G (Welsh-Powell heuristic for complement coloring).
+    uint8_t perm[kMaxV];
+    for (int i = 0; i < m_; ++i) perm[i] = static_cast<uint8_t>(i);
+    std::sort(perm, perm + m_, [&](uint8_t a, uint8_t b) {
       if (deg[a] != deg[b]) return deg[a] < deg[b];
-      if (verts[a].r != verts[b].r) return verts[a].r < verts[b].r;
-      return verts[a].c < verts[b].c;
+      const VertexInfo& va = allVerts[globalIds[a]];
+      const VertexInfo& vb = allVerts[globalIds[b]];
+      if (va.r != vb.r) return va.r < vb.r;
+      return va.c < vb.c;
     });
 
     allBits_ = Bits{};
     for (int i = 0; i < m_; ++i) {
       allBits_.set(i);
-      coords_[i] = {verts[perm[i]].r, verts[perm[i]].c};
+      const VertexInfo& v = allVerts[globalIds[perm[i]]];
+      coordR_[i] = v.r;
+      coordC_[i] = v.c;
       adj_[i] = Bits{};
       adj_[i].set(i);
     }
 
-    // Build adjacency bitsets and the 4 structural clique covers for this component.
+    // Build component-local segment clique covers & adjacency bitsets in O(m) per direction.
+    int segMap[kMaxCells];
     for (int d = 0; d < 4; ++d) {
+      const int lim = totalGlobalSegs[d];
+      for (int s = 0; s < lim; ++s) segMap[s] = -1;
       segCount_[d] = 0;
-      std::vector<std::pair<int, int>> pairs;
-      pairs.reserve(static_cast<size_t>(m_));
-      for (int i = 0; i < m_; ++i) pairs.emplace_back(verts[perm[i]].seg[d], i);
-      std::sort(pairs.begin(), pairs.end());
+      initActiveSeg_[d] = SegBits{};
 
-      int idx = 0;
-      while (idx < m_) {
-        const int sid = pairs[idx].first;
-        Bits mask{};
-        while (idx < m_ && pairs[idx].first == sid) {
-          mask.set(pairs[idx].second);
-          ++idx;
+      for (int i = 0; i < m_; ++i) {
+        const int gSeg = allVerts[globalIds[perm[i]]].seg[d];
+        int localSeg = segMap[gSeg];
+        if (localSeg < 0) {
+          localSeg = segCount_[d]++;
+          segMap[gSeg] = localSeg;
+          segMasks_[d][localSeg] = Bits{};
+          initActiveSeg_[d].set(localSeg);
         }
-        segMasks_[d][segCount_[d]++] = mask;
-        Bits tmp = mask;
+        segMasks_[d][localSeg].set(i);
+      }
+
+      for (int s = 0; s < segCount_[d]; ++s) {
+        Bits tmp = segMasks_[d][s];
         while (!tmp.empty()) {
           const int u = tmp.lsb();
           tmp.clear(u);
-          adj_[u] |= mask;
+          adj_[u] |= segMasks_[d][s];
         }
       }
     }
@@ -237,36 +245,75 @@ class ComponentSolver {
     }
   }
 
-  std::vector<Board> solve() {
+  std::vector<Board> solve(const uint8_t* extraR = nullptr, const uint8_t* extraC = nullptr,
+                           int extraCnt = 0) {
     bestSize_ = computeWarmStartLowerBound();
+    flatCount_ = 0;
+    spilled_ = false;
+    spilledBoards_.clear();
+
     if (recordSnapshots_) {
-      dfs<true>(0, allBits_);
+      dfs<true>(0, allBits_, initActiveSeg_);
     } else {
-      dfs<false>(0, allBits_);
+      dfs<false>(0, allBits_, initActiveSeg_);
     }
-    return std::move(bestBoards_);
+
+    if (spilled_) {
+      if (extraCnt > 0) {
+        for (Board& b : spilledBoards_) {
+          b.reserve(b.size() + static_cast<size_t>(extraCnt));
+          for (int k = 0; k < extraCnt; ++k) {
+            b.emplace_back(static_cast<int>(extraR[k]), static_cast<int>(extraC[k]));
+          }
+        }
+      }
+      return std::move(spilledBoards_);
+    }
+
+    std::vector<Board> out;
+    out.reserve(flatCount_);
+    const int q = bestSize_;
+    const size_t stride = static_cast<size_t>(q) * 2;
+    const size_t totalQ = static_cast<size_t>(q + extraCnt);
+    for (size_t i = 0; i < flatCount_; ++i) {
+      out.emplace_back();
+      Board& b = out.back();
+      b.reserve(totalQ);
+      for (int k = 0; k < extraCnt; ++k) {
+        b.emplace_back(static_cast<int>(extraR[k]), static_cast<int>(extraC[k]));
+      }
+      const uint8_t* ptr = g_flatCells + i * stride;
+      for (int k = 0; k < q; ++k) {
+        b.emplace_back(static_cast<int>(ptr[2 * k]), static_cast<int>(ptr[2 * k + 1]));
+      }
+    }
+    return out;
   }
 
  private:
-  int m_;
-  bool recordSnapshots_;
+  int m_ = 0;
+  bool recordSnapshots_ = false;
   Bits allBits_{};
-  Cell coords_[kMaxV];
+  uint8_t coordR_[kMaxV];
+  uint8_t coordC_[kMaxV];
   Bits adj_[kMaxV];
   Bits nonAdj_[kMaxV];
-  Bits segMasks_[4][kMaxV];
-  int segCount_[4]{};
+  Bits segMasks_[4][kMaxSegs];
+  int segCount_[4];
+  SegBits initActiveSeg_[4];
 
-  // Scratch buffers shared across recursion frames (overwritten before recursing).
+  // Shared scratch buffers across recursion (overwritten before recursing).
   Bits greedyCliques_[kMaxV];
-  int greedySizes_[kMaxV];
+  uint8_t greedySizes_[kMaxV];
   Bits chosenCliques_[kMaxV];
-  int chosenSizes_[kMaxV];
+  uint8_t chosenSizes_[kMaxV];
 
-  int cur_[kMaxV]{};
+  uint8_t cur_[kMaxV];
   int bestSize_ = 0;
+  size_t flatCount_ = 0;
+  bool spilled_ = false;
   long long snapCounter_ = 0;
-  std::vector<Board> bestBoards_;
+  std::vector<Board> spilledBoards_;
 
   static inline uint32_t xorshift32(uint32_t& state) {
     state ^= state << 13;
@@ -275,19 +322,85 @@ class ComponentSolver {
     return state;
   }
 
-  // Deterministic multi-start minimum-degree greedy + 1-for-2 local-search polish.
+  // Adaptive deterministic minimum-degree greedy + 1-for-2 swap polish.
   int computeWarmStartLowerBound() const {
-    int best = 0;
+    const int trials = (m_ <= 24) ? 1 : (m_ <= 64) ? 2 : 16;
     uint32_t rng = 0x243F6A88u ^ static_cast<uint32_t>(m_ * 2654435761u);
-    const int trials = m_ <= 32 ? 12 : 28;
 
-    int chosen[kMaxV];
-    int coverCnt[kMaxV];
+    int bestSz = 0;
+    uint8_t chosen[kMaxV];
+    uint8_t bestChosen[kMaxV];
+
+    auto runPolish = [&](uint8_t* arr, int sz) -> int {
+      uint8_t coverCnt[kMaxV]{};
+      for (int i = 0; i < sz; ++i) {
+        Bits att = adj_[arr[i]];
+        while (!att.empty()) {
+          const int u = att.lsb();
+          att.clear(u);
+          ++coverCnt[u];
+        }
+      }
+
+      bool improved = true;
+      while (improved) {
+        improved = false;
+        for (int idx = 0; idx < sz; ++idx) {
+          const int u = arr[idx];
+          Bits excl{};
+          Bits nb = adj_[u];
+          nb.clear(u);
+          while (!nb.empty()) {
+            const int x = nb.lsb();
+            nb.clear(x);
+            if (coverCnt[x] == 1) excl.set(x);
+          }
+          if (excl.popcount() < 2) continue;
+
+          int rx = -1, ry = -1;
+          Bits it = excl;
+          while (!it.empty()) {
+            const int x = it.lsb();
+            it.clear(x);
+            Bits compat = excl & nonAdj_[x];
+            if (compat.any()) {
+              rx = x;
+              ry = compat.lsb();
+              break;
+            }
+          }
+          if (rx >= 0) {
+            Bits dec = adj_[u];
+            while (!dec.empty()) {
+              const int w = dec.lsb();
+              dec.clear(w);
+              --coverCnt[w];
+            }
+            arr[idx] = static_cast<uint8_t>(rx);
+            arr[sz++] = static_cast<uint8_t>(ry);
+            Bits inc1 = adj_[rx];
+            while (!inc1.empty()) {
+              const int w = inc1.lsb();
+              inc1.clear(w);
+              ++coverCnt[w];
+            }
+            Bits inc2 = adj_[ry];
+            while (!inc2.empty()) {
+              const int w = inc2.lsb();
+              inc2.clear(w);
+              ++coverCnt[w];
+            }
+            improved = true;
+            break;
+          }
+        }
+      }
+      return sz;
+    };
 
     for (int t = 0; t < trials; ++t) {
       Bits rem = allBits_;
       int sz = 0;
-      for (int i = 0; i < m_; ++i) coverCnt[i] = 0;
 
       while (!rem.empty()) {
         int bestV = -1;
@@ -307,135 +420,166 @@ class ComponentSolver {
             if ((xorshift32(rng) % static_cast<uint32_t>(ties)) == 0) bestV = v;
           }
         }
-        chosen[sz++] = bestV;
-        Bits attacked = adj_[bestV];
-        while (!attacked.empty()) {
-          const int u = attacked.lsb();
-          attacked.clear(u);
-          ++coverCnt[u];
-        }
+        chosen[sz++] = static_cast<uint8_t>(bestV);
         rem &= nonAdj_[bestV];
       }
 
-      // 1-for-2 swap polish: replace one queen u with two mutually non-attacking cells
-      // that were exclusively attacked by u.
-      bool improved = true;
-      while (improved) {
-        improved = false;
-        for (int idx = 0; idx < sz; ++idx) {
-          const int u = chosen[idx];
-          Bits excl{};
-          Bits nb = adj_[u];
-          nb.clear(u);
-          while (!nb.empty()) {
-            const int x = nb.lsb();
-            nb.clear(x);
-            if (coverCnt[x] == 1) excl.set(x);
-          }
-          if (excl.popcount() < 2) continue;
-
-          // Look for two non-adjacent vertices x, y in excl.
-          int rx = -1, ry = -1;
-          Bits it = excl;
-          while (!it.empty()) {
-            const int x = it.lsb();
-            it.clear(x);
-            Bits compat = excl & nonAdj_[x];
-            if (compat.any()) {
-              rx = x;
-              ry = compat.lsb();
-              break;
-            }
-          }
-          if (rx >= 0) {
-            // Remove u
-            Bits dec = adj_[u];
-            while (!dec.empty()) {
-              const int w = dec.lsb();
-              dec.clear(w);
-              --coverCnt[w];
-            }
-            // Add rx and ry
-            chosen[idx] = rx;
-            chosen[sz++] = ry;
-            Bits inc1 = adj_[rx];
-            while (!inc1.empty()) {
-              const int w = inc1.lsb();
-              inc1.clear(w);
-              ++coverCnt[w];
-            }
-            Bits inc2 = adj_[ry];
-            while (!inc2.empty()) {
-              const int w = inc2.lsb();
-              inc2.clear(w);
-              ++coverCnt[w];
-            }
-            improved = true;
-            break;
-          }
+      if (m_ > 64 && sz >= bestSz - 1) {
+        sz = runPolish(chosen, sz);
+      }
+      if (sz > bestSz) {
+        bestSz = sz;
+        if (m_ > 24 && m_ <= 64) {
+          for (int i = 0; i < sz; ++i) bestChosen[i] = chosen[i];
         }
       }
-
-      if (sz > best) best = sz;
     }
-    return best;
+
+    if (m_ > 24 && m_ <= 64 && bestSz > 0) {
+      bestSz = runPolish(bestChosen, bestSz);
+    }
+    return bestSz;
+  }
+
+  void spillFlatToVector() {
+    const int q = bestSize_;
+    const size_t stride = static_cast<size_t>(q) * 2;
+    spilledBoards_.reserve(flatCount_ + 64);
+    for (size_t i = 0; i < flatCount_; ++i) {
+      spilledBoards_.emplace_back();
+      Board& b = spilledBoards_.back();
+      b.reserve(static_cast<size_t>(q));
+      const uint8_t* ptr = g_flatCells + i * stride;
+      for (int k = 0; k < q; ++k) {
+        b.emplace_back(static_cast<int>(ptr[2 * k]), static_cast<int>(ptr[2 * k + 1]));
+      }
+    }
+    spilled_ = true;
+    flatCount_ = 0;
   }
 
   template <bool Debug>
-  inline void emitBoard(int placed, const char* tag) {
-    Board b;
-    b.reserve(static_cast<size_t>(placed));
-    for (int i = 0; i < placed; ++i) b.push_back(coords_[cur_[i]]);
+  inline void recordBoard(int placed, const char* tag) {
+    if (placed < bestSize_) return;
+    if (placed > bestSize_) {
+      bestSize_ = placed;
+      flatCount_ = 0;
+      if (spilled_) {
+        spilled_ = false;
+        spilledBoards_.clear();
+      }
+    }
+
     if constexpr (Debug) {
       if (++snapCounter_ <= 50 || snapCounter_ % kSnapshotEvery == 0) {
+        Board b;
+        b.reserve(static_cast<size_t>(placed));
+        for (int i = 0; i < placed; ++i) b.emplace_back(coordR_[cur_[i]], coordC_[cur_[i]]);
         snapshot(b, std::string(tag) + ": " + std::to_string(placed) + " queens");
       }
     }
-    bestBoards_.push_back(std::move(b));
+
+    const size_t stride = static_cast<size_t>(placed) * 2;
+    if (!spilled_) {
+      if ((flatCount_ + 1) * stride <= kFlatCellBufCap) {
+        uint8_t* dst = g_flatCells + flatCount_ * stride;
+        for (int i = 0; i < placed; ++i) {
+          dst[2 * i] = coordR_[cur_[i]];
+          dst[2 * i + 1] = coordC_[cur_[i]];
+        }
+        ++flatCount_;
+        return;
+      }
+      spillFlatToVector();
+    }
+
+    spilledBoards_.emplace_back();
+    Board& b = spilledBoards_.back();
+    b.reserve(static_cast<size_t>(placed));
+    for (int i = 0; i < placed; ++i) b.emplace_back(coordR_[cur_[i]], coordC_[cur_[i]]);
   }
 
   template <bool Debug>
-  void dfs(int placed, Bits P) {
+  void dfs(int placed, Bits P, const SegBits activeSeg[4]) {
     if (P.empty()) {
-      if (placed > bestSize_) {
-        bestSize_ = placed;
-        bestBoards_.clear();
-        emitBoard<Debug>(placed, "new record");
-      } else if (placed == bestSize_) {
-        emitBoard<Debug>(placed, "optimal board");
+      recordBoard<Debug>(placed, "optimal board");
+      return;
+    }
+
+    const int remVerts = P.popcount();
+    const int need = bestSize_ - placed;
+    if (remVerts < need) return;
+
+    // O(1) fast paths for tiny remaining subgraphs (|P| == 1 or |P| == 2).
+    if (remVerts == 1) {
+      cur_[placed] = static_cast<uint8_t>(P.lsb());
+      recordBoard<Debug>(placed + 1, "optimal board");
+      return;
+    }
+    if (remVerts == 2) {
+      const int u = P.lsb();
+      Bits tmp = P;
+      tmp.clear(u);
+      const int v = tmp.lsb();
+      if (!adj_[u].test(v)) {
+        cur_[placed] = static_cast<uint8_t>(u);
+        cur_[placed + 1] = static_cast<uint8_t>(v);
+        recordBoard<Debug>(placed + 2, "optimal board");
+      } else if (placed + 1 >= bestSize_) {
+        cur_[placed] = static_cast<uint8_t>(u);
+        recordBoard<Debug>(placed + 1, "optimal board");
+        cur_[placed] = static_cast<uint8_t>(v);
+        recordBoard<Debug>(placed + 1, "optimal board");
       }
       return;
     }
 
-    int need = bestSize_ - placed;
-    if (P.popcount() < need) return;
-
-    // 1. Evaluate all 4 structural segment clique covers (row, col, d1, d2) with instant pruning.
+    // 1. Evaluate all 4 structural segment clique covers using active-segment bitmasks.
+    SegBits nextActive[4];
     int bestDir = 0;
     int structK = kMaxV + 1;
     int structMinSz = kMaxV + 1;
+    int forcedUnitV = -1;
 
     for (int d = 0; d < 4; ++d) {
+      SegBits alive = activeSeg[d];
+      SegBits kept{};
       int cnt = 0;
       int minSz = kMaxV + 1;
-      const int sc = segCount_[d];
-      for (int s = 0; s < sc; ++s) {
+      int unitV = -1;
+      while (!alive.empty()) {
+        const int s = alive.lsb();
+        alive.clear(s);
         const Bits inter = segMasks_[d][s] & P;
         if (inter.any()) {
+          kept.set(s);
           ++cnt;
           const int sz = inter.popcount();
-          if (sz < minSz) minSz = sz;
+          if (sz < minSz) {
+            minSz = sz;
+            if (sz == 1) unitV = inter.lsb();
+          }
         }
       }
-      if (cnt < need) return;  // exact upper bound prune!
+      if (cnt < need) return;
+      nextActive[d] = kept;
       if (cnt < structK || (cnt == structK && minSz < structMinSz)) {
         structK = cnt;
         structMinSz = minSz;
         bestDir = d;
+        forcedUnitV = (minSz == 1) ? unitV : -1;
       }
     }
 
-    // 2. Compute bitset greedy clique cover (often strictly tighter via 2x2 / cross-line cliques).
+    // Tight zero-slack unit propagation: if an exact clique cover has size == need
+    // and contains a size-1 clique {v}, then v MUST be chosen in every optimal extension.
+    if (structK == need && forcedUnitV >= 0) {
+      cur_[placed] = static_cast<uint8_t>(forcedUnitV);
+      dfs<Debug>(placed + 1, P & nonAdj_[forcedUnitV], nextActive);
+      return;
+    }
+
+    // 2. Greedy bitset clique cover (packs 2x2 / cross-line cliques into single cliques).
     int greedyK = 0;
     int greedyMinSz = kMaxV + 1;
     {
@@ -453,14 +597,14 @@ class ComponentSolver {
           avail &= adj_[v];
         }
         greedyCliques_[greedyK] = clique;
-        greedySizes_[greedyK] = sz;
+        greedySizes_[greedyK] = static_cast<uint8_t>(sz);
         if (sz < greedyMinSz) greedyMinSz = sz;
         ++greedyK;
       }
     }
-    if (greedyK < need) return;  // exact upper bound prune!
+    if (greedyK < need) return;
 
-    // 3. Pick the winning clique cover (fewest cliques; tie-break by smallest MRV clique).
+    // 3. Select the tightest clique cover (fewest cliques; tie-break by smallest MRV clique).
     int K = 0;
     const bool useGreedy =
         (greedyK < structK) || (greedyK == structK && greedyMinSz <= structMinSz);
@@ -471,25 +615,24 @@ class ComponentSolver {
         chosenSizes_[i] = greedySizes_[i];
       }
     } else {
-      const int sc = segCount_[bestDir];
-      for (int s = 0; s < sc; ++s) {
+      SegBits alive = nextActive[bestDir];
+      while (!alive.empty()) {
+        const int s = alive.lsb();
+        alive.clear(s);
         const Bits inter = segMasks_[bestDir][s] & P;
-        if (inter.any()) {
-          chosenCliques_[K] = inter;
-          chosenSizes_[K] = inter.popcount();
-          ++K;
-        }
+        chosenCliques_[K] = inter;
+        chosenSizes_[K] = static_cast<uint8_t>(inter.popcount());
+        ++K;
       }
     }
 
-    // 4. Forced isolated-vertex reduction: any size-1 clique whose vertex has degree 0 in P
-    //    MUST belong to every maximum independent set of P.
+    // 4. Forced isolated-vertex reduction: degree-0 vertices in P belong to every MIS.
     int writeIdx = 0;
     for (int i = 0; i < K; ++i) {
       if (chosenSizes_[i] == 1) {
         const int v = chosenCliques_[i].lsb();
         if ((adj_[v] & P) == chosenCliques_[i]) {
-          cur_[placed++] = v;
+          cur_[placed++] = static_cast<uint8_t>(v);
           P.clear(v);
           continue;
         }
@@ -501,21 +644,13 @@ class ComponentSolver {
     K = writeIdx;
 
     if (K == 0) {
-      if (placed > bestSize_) {
-        bestSize_ = placed;
-        bestBoards_.clear();
-        emitBoard<Debug>(placed, "new record");
-      } else if (placed == bestSize_) {
-        emitBoard<Debug>(placed, "optimal board");
-      }
+      recordBoard<Debug>(placed, "optimal board");
       return;
     }
-
     if (placed + K < bestSize_) return;
 
-    // 5. Bucket-sort cliques in DESCENDING order of size so the smallest cliques are placed
-    //    at the end of order[] (high bound index), giving optimal MRV branching and zero skip
-    //    branches when placed + K == bestSize_.
+    // 5. Bucket-sort cliques in descending size so smallest cliques sit at the end of order[]
+    //    (optimal MRV; zero skip branches whenever placed + K == bestSize_).
     constexpr int kMaxBucket = 16;
     int bucketHead[kMaxBucket + 1];
     int nextInBucket[kMaxV];
@@ -553,8 +688,8 @@ class ComponentSolver {
       if (placed + static_cast<int>(bound[i]) < bestSize_) break;
       const int v = static_cast<int>(order[i]);
       prefix.clear(v);
-      cur_[placed] = v;
-      dfs<Debug>(placed + 1, prefix & nonAdj_[v]);
+      cur_[placed] = static_cast<uint8_t>(v);
+      dfs<Debug>(placed + 1, prefix & nonAdj_[v], nextActive);
     }
   }
 };
@@ -566,45 +701,53 @@ class NormalWalledFastPath {
   explicit NormalWalledFastPath(int n) : n_(n), allMask_((1u << n) - 1u) {}
 
   std::vector<Board> solve() {
+    halfCount_ = 0;
     if (snapshotsEnabled()) {
       runSearch<true>();
     } else {
       runSearch<false>();
     }
-    return std::move(boards_);
+
+    std::vector<Board> out;
+    out.reserve(halfCount_ * 2);
+    for (size_t i = 0; i < halfCount_; ++i) {
+      const uint8_t* src = g_flatCells + i * static_cast<size_t>(n_);
+      out.emplace_back();
+      Board& a = out.back();
+      a.reserve(static_cast<size_t>(n_));
+      for (int r = 0; r < n_; ++r) a.emplace_back(r, static_cast<int>(src[r]));
+
+      out.emplace_back();
+      Board& b = out.back();
+      b.reserve(static_cast<size_t>(n_));
+      for (int r = 0; r < n_; ++r) b.emplace_back(r, n_ - 1 - static_cast<int>(src[r]));
+
+      if (snapshotsEnabled()) {
+        snapshot(a, "board " + std::to_string(out.size() - 1));
+        snapshot(b, "board " + std::to_string(out.size()) + " (mirror)");
+      }
+    }
+    return out;
   }
 
  private:
   int n_;
   uint32_t allMask_;
-  int cur_[32]{};
-  std::vector<Board> boards_;
+  uint8_t cur_[32]{};
+  size_t halfCount_ = 0;
 
-  template <bool Debug>
-  inline void emitPair() {
-    Board a;
-    a.reserve(static_cast<size_t>(n_));
-    Board b;
-    b.reserve(static_cast<size_t>(n_));
-    for (int r = 0; r < n_; ++r) {
-      a.emplace_back(r, cur_[r]);
-      b.emplace_back(r, n_ - 1 - cur_[r]);
-    }
-    if constexpr (Debug) {
-      snapshot(a, "board " + std::to_string(boards_.size() + 1));
-      snapshot(b, "board " + std::to_string(boards_.size() + 2) + " (mirror)");
-    }
-    boards_.push_back(std::move(a));
-    boards_.push_back(std::move(b));
+  inline void storeHalf() {
+    uint8_t* dst = g_flatCells + halfCount_ * static_cast<size_t>(n_);
+    for (int r = 0; r < n_; ++r) dst[r] = cur_[r];
+    ++halfCount_;
   }
 
-  template <bool Debug>
   void dfs(int row, uint32_t cols, uint32_t dLeft, uint32_t dRight) {
     uint32_t avail = allMask_ & ~(cols | dLeft | dRight);
     if (!avail) return;
     if (row == n_ - 1) {
-      cur_[row] = __builtin_ctz(avail);
-      emitPair<Debug>();
+      cur_[row] = static_cast<uint8_t>(__builtin_ctz(avail));
+      storeHalf();
       return;
     }
     const int nextRow = row + 1;
@@ -615,9 +758,9 @@ class NormalWalledFastPath {
         const uint32_t lastAvail =
             allMask_ & ~((cols | bit) | ((dLeft | bit) >> 1) | ((dRight | bit) << 1));
         if (lastAvail) {
-          cur_[row] = __builtin_ctz(bit);
-          cur_[nextRow] = __builtin_ctz(lastAvail);
-          emitPair<Debug>();
+          cur_[row] = static_cast<uint8_t>(__builtin_ctz(bit));
+          cur_[nextRow] = static_cast<uint8_t>(__builtin_ctz(lastAvail));
+          storeHalf();
         }
       }
       return;
@@ -625,8 +768,8 @@ class NormalWalledFastPath {
     while (avail) {
       const uint32_t bit = avail & -avail;
       avail ^= bit;
-      cur_[row] = __builtin_ctz(bit);
-      dfs<Debug>(nextRow, cols | bit, (dLeft | bit) >> 1, (dRight | bit) << 1);
+      cur_[row] = static_cast<uint8_t>(__builtin_ctz(bit));
+      dfs(nextRow, cols | bit, (dLeft | bit) >> 1, (dRight | bit) << 1);
     }
   }
 
@@ -635,12 +778,12 @@ class NormalWalledFastPath {
     const int half = n_ >> 1;
     for (int c0 = 0; c0 < half; ++c0) {
       const uint32_t bit0 = 1u << c0;
-      cur_[0] = c0;
-      dfs<Debug>(1, bit0, bit0 >> 1, bit0 << 1);
+      cur_[0] = static_cast<uint8_t>(c0);
+      dfs(1, bit0, bit0 >> 1, bit0 << 1);
     }
     if (n_ & 1) {
       const uint32_t bit0 = 1u << half;
-      cur_[0] = half;
+      cur_[0] = static_cast<uint8_t>(half);
       const uint32_t cols1 = bit0;
       const uint32_t dLeft1 = bit0 >> 1;
       const uint32_t dRight1 = bit0 << 1;
@@ -648,223 +791,258 @@ class NormalWalledFastPath {
       while (avail1) {
         const uint32_t bit1 = avail1 & -avail1;
         avail1 ^= bit1;
-        cur_[1] = __builtin_ctz(bit1);
-        dfs<Debug>(2, cols1 | bit1, (dLeft1 | bit1) >> 1, (dRight1 | bit1) << 1);
+        cur_[1] = static_cast<uint8_t>(__builtin_ctz(bit1));
+        dfs(2, cols1 | bit1, (dLeft1 | bit1) >> 1, (dRight1 | bit1) << 1);
       }
     }
   }
 };
 
-// ---- Top-Level Orchestrator ----
+// ---- Top-Level Orchestrator (Zero Temp Heap for Graph & Components) ----
 
 std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) {
-  if (n <= 0) return {};
-
-  int wallCount = 0;
-  int freeCount = 0;
+  if (n <= 0 || static_cast<int>(grid.size()) != n) return {};
   for (int r = 0; r < n; ++r) {
+    if (static_cast<int>(grid[r].size()) != n) return {};
+  }
+
+  int cellId[kMaxCells];
+  VertexInfo verts[kMaxCells];
+  int freeCount = 0;
+  int wallCount = 0;
+
+  for (int r = 0; r < n; ++r) {
+    const std::string& row = grid[r];
     for (int c = 0; c < n; ++c) {
-      if (grid[r][c] == 'W')
+      if (row[c] == 'W') {
+        cellId[r * n + c] = -1;
         ++wallCount;
-      else
+      } else {
+        cellId[r * n + c] = freeCount;
+        verts[freeCount] = {static_cast<uint8_t>(r), static_cast<uint8_t>(c), {0, 0, 0, 0}};
         ++freeCount;
+      }
     }
   }
 
-  // Full-wall board: 1 optimal empty board (0 queens).
   if (freeCount == 0) {
     std::vector<Board> out(1);
     NQ_SNAPSHOT(out[0], "empty optimal board (all walls)");
     return out;
   }
 
-  // No walls and N >= 4: identical to Normal N-Queens.
   if (wallCount == 0 && n >= 4) {
     return NormalWalledFastPath(n).solve();
   }
 
-  // Build cell index map and 4 segment IDs per free cell.
-  std::vector<int> cellId(static_cast<size_t>(n * n), -1);
-  std::vector<VertexInfo> verts;
-  verts.reserve(static_cast<size_t>(freeCount));
-  for (int r = 0; r < n; ++r) {
-    for (int c = 0; c < n; ++c) {
-      if (grid[r][c] != 'W') {
-        cellId[r * n + c] = static_cast<int>(verts.size());
-        verts.push_back({r, c, {-1, -1, -1, -1}});
-      }
-    }
+  // Build 4 segment partitions and closed-neighborhood bitsets in O(V * N).
+  Bits192 globalAdj[kMaxCells];
+  Bits192 allGlobalBits{};
+  for (int i = 0; i < freeCount; ++i) {
+    globalAdj[i] = Bits192{};
+    allGlobalBits.set(i);
   }
 
+  int totalSegs[4] = {0, 0, 0, 0};
+  int runBuf[32];
+
+  auto flushRun = [&](int dir, int len) {
+    if (len == 0) return;
+    const uint8_t sid = static_cast<uint8_t>(totalSegs[dir]++);
+    Bits192 mask{};
+    for (int k = 0; k < len; ++k) {
+      const int id = runBuf[k];
+      verts[id].seg[dir] = sid;
+      mask.set(id);
+    }
+    for (int k = 0; k < len; ++k) {
+      globalAdj[runBuf[k]] |= mask;
+    }
+  };
+
   // 0: Row segments
-  int segId = 0;
   for (int r = 0; r < n; ++r) {
-    bool inSeg = false;
+    int len = 0;
     for (int c = 0; c < n; ++c) {
       const int id = cellId[r * n + c];
       if (id >= 0) {
-        if (!inSeg) {
-          ++segId;
-          inSeg = true;
-        }
-        verts[id].seg[0] = segId - 1;
-      } else {
-        inSeg = false;
+        runBuf[len++] = id;
+      } else if (len > 0) {
+        flushRun(0, len);
+        len = 0;
       }
     }
+    flushRun(0, len);
   }
 
   // 1: Column segments
-  segId = 0;
   for (int c = 0; c < n; ++c) {
-    bool inSeg = false;
+    int len = 0;
     for (int r = 0; r < n; ++r) {
       const int id = cellId[r * n + c];
       if (id >= 0) {
-        if (!inSeg) {
-          ++segId;
-          inSeg = true;
-        }
-        verts[id].seg[1] = segId - 1;
-      } else {
-        inSeg = false;
+        runBuf[len++] = id;
+      } else if (len > 0) {
+        flushRun(1, len);
+        len = 0;
       }
     }
+    flushRun(1, len);
   }
 
-  // 2: Main diagonal (r - c = const, step (+1, +1))
-  segId = 0;
+  // 2: Main diagonals (r - c = const)
   for (int diff = -(n - 1); diff <= n - 1; ++diff) {
     int r = diff >= 0 ? diff : 0;
     int c = diff >= 0 ? 0 : -diff;
-    bool inSeg = false;
+    int len = 0;
     while (r < n && c < n) {
       const int id = cellId[r * n + c];
       if (id >= 0) {
-        if (!inSeg) {
-          ++segId;
-          inSeg = true;
-        }
-        verts[id].seg[2] = segId - 1;
-      } else {
-        inSeg = false;
+        runBuf[len++] = id;
+      } else if (len > 0) {
+        flushRun(2, len);
+        len = 0;
       }
       ++r;
       ++c;
     }
+    flushRun(2, len);
   }
 
-  // 3: Anti-diagonal (r + c = const, step (+1, -1))
-  segId = 0;
+  // 3: Anti-diagonals (r + c = const)
   for (int sum = 0; sum <= 2 * (n - 1); ++sum) {
     int r = sum < n ? 0 : sum - (n - 1);
     int c = sum - r;
-    bool inSeg = false;
+    int len = 0;
     while (r < n && c >= 0) {
       const int id = cellId[r * n + c];
       if (id >= 0) {
-        if (!inSeg) {
-          ++segId;
-          inSeg = true;
-        }
-        verts[id].seg[3] = segId - 1;
-      } else {
-        inSeg = false;
+        runBuf[len++] = id;
+      } else if (len > 0) {
+        flushRun(3, len);
+        len = 0;
       }
       ++r;
       --c;
     }
+    flushRun(3, len);
   }
 
-  // Build adjacency lists for connected component decomposition.
-  const int V = static_cast<int>(verts.size());
-  std::vector<std::vector<int>> adjList(static_cast<size_t>(V));
-  for (int i = 0; i < V; ++i) {
-    for (int j = i + 1; j < V; ++j) {
-      if (verts[i].seg[0] == verts[j].seg[0] || verts[i].seg[1] == verts[j].seg[1] ||
-          verts[i].seg[2] == verts[j].seg[2] || verts[i].seg[3] == verts[j].seg[3]) {
-        adjList[i].push_back(j);
-        adjList[j].push_back(i);
-      }
-    }
-  }
+  // Zero-heap Bitset Connected Component Decomposition.
+  uint8_t forcedR[kMaxCells];
+  uint8_t forcedC[kMaxCells];
+  int forcedCount = 0;
 
-  std::vector<char> vis(static_cast<size_t>(V), 0);
-  Board forcedQueens;
-  std::vector<std::vector<Board>> compSolutions;
-  std::vector<int> q;
-  q.reserve(static_cast<size_t>(V));
+  Bits192 cliqueComps[kMaxCells];
+  int cliqueCompCount = 0;
 
-  // Snapshot inside ComponentSolver only when there is a single whole-board component,
-  // otherwise snapshot the combined final optimal boards so snapshots show complete boards.
-  std::vector<std::vector<VertexInfo>> complexComps;
+  Bits192 complexComps[64];
+  int complexCompSizes[64];
+  int complexCompCount = 0;
 
-  for (int start = 0; start < V; ++start) {
-    if (vis[start]) continue;
-    q.clear();
-    q.push_back(start);
-    vis[start] = 1;
-    for (size_t qi = 0; qi < q.size(); ++qi) {
-      const int u = q[qi];
-      for (int w : adjList[u]) {
-        if (!vis[w]) {
-          vis[w] = 1;
-          q.push_back(w);
-        }
-      }
+  Bits192 unvisited = allGlobalBits;
+  while (!unvisited.empty()) {
+    const int start = unvisited.lsb();
+    unvisited.clear(start);
+    Bits192 comp{};
+    comp.set(start);
+    Bits192 frontier = globalAdj[start] & unvisited;
+    while (!frontier.empty()) {
+      const int u = frontier.lsb();
+      frontier.clear(u);
+      unvisited.clear(u);
+      comp.set(u);
+      frontier |= (globalAdj[u] & unvisited);
     }
 
-    const int compSize = static_cast<int>(q.size());
+    const int compSize = comp.popcount();
     if (compSize == 1) {
-      forcedQueens.emplace_back(verts[q[0]].r, verts[q[0]].c);
+      forcedR[forcedCount] = verts[start].r;
+      forcedC[forcedCount] = verts[start].c;
+      ++forcedCount;
       continue;
     }
 
-    // Check if the component is a pure clique (every vertex has degree compSize - 1).
     bool isClique = true;
-    for (int u : q) {
-      if (static_cast<int>(adjList[u].size()) != compSize - 1) {
+    Bits192 it = comp;
+    while (!it.empty()) {
+      const int u = it.lsb();
+      it.clear(u);
+      if (!(globalAdj[u] == comp)) {
         isClique = false;
         break;
       }
     }
     if (isClique) {
-      std::vector<Board> cliqueBoards;
-      cliqueBoards.reserve(static_cast<size_t>(compSize));
-      for (int u : q) {
-        cliqueBoards.push_back({{verts[u].r, verts[u].c}});
-      }
-      compSolutions.push_back(std::move(cliqueBoards));
+      cliqueComps[cliqueCompCount++] = comp;
       continue;
     }
 
-    std::vector<VertexInfo> subVerts;
-    subVerts.reserve(static_cast<size_t>(compSize));
-    for (int u : q) subVerts.push_back(verts[u]);
-    complexComps.push_back(std::move(subVerts));
+    complexComps[complexCompCount] = comp;
+    complexCompSizes[complexCompCount] = compSize;
+    ++complexCompCount;
   }
 
-  const bool singleWholeComponent =
-      forcedQueens.empty() && compSolutions.empty() && complexComps.size() == 1;
   const bool debug = snapshotsEnabled();
+  const bool singleComplexNoCliques = (cliqueCompCount == 0 && complexCompCount == 1);
 
-  for (const auto& subVerts : complexComps) {
-    const int m = static_cast<int>(subVerts.size());
+  if (singleComplexNoCliques) {
+    const int m = complexCompSizes[0];
+    const bool recSnap = debug && forcedCount == 0;
     std::vector<Board> sol;
     if (m <= 64) {
-      sol = ComponentSolver<Bits64>(subVerts, debug && singleWholeComponent).solve();
+      sol = ComponentSolver<Bits64>(verts, globalAdj, totalSegs, complexComps[0], recSnap)
+                .solve(forcedR, forcedC, forcedCount);
     } else if (m <= 128) {
-      sol = ComponentSolver<Bits128>(subVerts, debug && singleWholeComponent).solve();
+      sol = ComponentSolver<Bits128>(verts, globalAdj, totalSegs, complexComps[0], recSnap)
+                .solve(forcedR, forcedC, forcedCount);
     } else {
-      sol = ComponentSolver<Bits192>(subVerts, debug && singleWholeComponent).solve();
+      sol = ComponentSolver<Bits192>(verts, globalAdj, totalSegs, complexComps[0], recSnap)
+                .solve(forcedR, forcedC, forcedCount);
     }
-    if (singleWholeComponent) return sol;
-    compSolutions.push_back(std::move(sol));
+    if (debug && forcedCount > 0) {
+      for (size_t i = 0; i < sol.size(); ++i) {
+        if (i < 50 || (i + 1) % kSnapshotEvery == 0) {
+          snapshot(sol[i], "optimal board " + std::to_string(i + 1) + " (" +
+                               std::to_string(sol[i].size()) + " queens)");
+        }
+      }
+    }
+    return sol;
   }
 
-  // Combine forcedQueens and all component optimal solutions via Cartesian product.
+  // Multi-component case: solve complex components, combine with forced queens & clique choices.
+  std::vector<std::vector<Board>> compSolutions;
+  compSolutions.reserve(static_cast<size_t>(cliqueCompCount + complexCompCount));
+
+  for (int i = 0; i < cliqueCompCount; ++i) {
+    std::vector<Board> cb;
+    cb.reserve(static_cast<size_t>(cliqueComps[i].popcount()));
+    Bits192 it = cliqueComps[i];
+    while (!it.empty()) {
+      const int u = it.lsb();
+      it.clear(u);
+      cb.push_back({{static_cast<int>(verts[u].r), static_cast<int>(verts[u].c)}});
+    }
+    compSolutions.push_back(std::move(cb));
+  }
+
+  for (int i = 0; i < complexCompCount; ++i) {
+    const int m = complexCompSizes[i];
+    if (m <= 64) {
+      compSolutions.push_back(
+          ComponentSolver<Bits64>(verts, globalAdj, totalSegs, complexComps[i], false).solve());
+    } else if (m <= 128) {
+      compSolutions.push_back(
+          ComponentSolver<Bits128>(verts, globalAdj, totalSegs, complexComps[i], false).solve());
+    } else {
+      compSolutions.push_back(
+          ComponentSolver<Bits192>(verts, globalAdj, totalSegs, complexComps[i], false).solve());
+    }
+  }
+
   size_t totalBoards = 1;
-  size_t totalQueens = forcedQueens.size();
+  size_t totalQueens = static_cast<size_t>(forcedCount);
   for (const auto& cs : compSolutions) {
     totalBoards *= cs.size();
     if (!cs.empty()) totalQueens += cs[0].size();
@@ -873,26 +1051,27 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
   std::vector<Board> result;
   result.reserve(totalBoards);
 
-  Board acc = forcedQueens;
-  acc.reserve(totalQueens);
+  Cell acc[kMaxCells];
+  for (int i = 0; i < forcedCount; ++i) {
+    acc[i] = {static_cast<int>(forcedR[i]), static_cast<int>(forcedC[i])};
+  }
 
-  auto combine = [&](auto&& self, size_t compIdx) -> void {
+  auto combine = [&](auto&& self, size_t compIdx, size_t curLen) -> void {
     if (compIdx == compSolutions.size()) {
-      result.push_back(acc);
+      result.emplace_back(acc, acc + curLen);
       if (debug && (result.size() <= 50 || result.size() % kSnapshotEvery == 0)) {
-        snapshot(acc, "optimal board " + std::to_string(result.size()) + " (" +
-                          std::to_string(acc.size()) + " queens)");
+        snapshot(result.back(), "optimal board " + std::to_string(result.size()) + " (" +
+                                    std::to_string(curLen) + " queens)");
       }
       return;
     }
-    const size_t baseLen = acc.size();
     for (const auto& b : compSolutions[compIdx]) {
-      acc.insert(acc.end(), b.begin(), b.end());
-      self(self, compIdx + 1);
-      acc.resize(baseLen);
+      size_t k = curLen;
+      for (const auto& cell : b) acc[k++] = cell;
+      self(self, compIdx + 1, k);
     }
   };
-  combine(combine, 0);
+  combine(combine, 0, static_cast<size_t>(forcedCount));
 
   return result;
 }
