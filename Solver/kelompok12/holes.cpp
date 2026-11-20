@@ -1,15 +1,3 @@
-// Kelompok 12 - Holes N-Queens Solver (Zero-Doubling + Hall-Threshold + Inline Base)
-// Algorithm: Bitmask Backtracking with Bipartite Feasibility Pruning,
-//            Dynamic Row-MRV, Forward Checking & Unique-Column Unit Propagation
-//
-// Optimizations:
-//   1. H == 0 dispatches to the mirror-symmetry Normal fast path.
-//   2. By Hall's Theorem, an n x n board where every row and column has >= 1 free cell
-//      can only lack a perfect matching if holeCount >= 2n - 2, so bitmask Kuhn matching
-//      is skipped when holeCount < 2n - 2.
-//   3. Inline rem == 1 and rem == 2 base cases cut bottom recursion calls by >50%.
-//   4. Static flat uint8_t scratch buffer eliminates mallocs during DFS and avoids outer
-//      std::vector doubling peak (exact single reserve at return).
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -21,7 +9,7 @@
 namespace {
 
 constexpr long long kSnapshotEvery = 500;
-constexpr size_t kSolBufCap = 262144;  // 256 KB static .bss scratch (0 heap)
+constexpr size_t kSolBufCap = 262144;
 
 uint8_t g_solBuf[kSolBufCap];
 
@@ -54,8 +42,7 @@ class HolesSolver {
     if (colUnion != allMask_) return {};
     if (holeCount == 0) return solveNormalMirror();
 
-    // Hall's Theorem minimum-holes threshold: if every row and col has >= 1 free cell,
-    // a matching failure requires at least 2 * (n - 1) holes.
+    // Teorema Hall: kegagalan matching saat semua baris/kolom tidak kosong butuh >= 2n - 2 lubang.
     if (holeCount >= 2 * n_ - 2 && !hasPerfectMatching()) return {};
 
     for (int r = 0; r < n_; ++r) {
@@ -254,6 +241,7 @@ class HolesSolver {
     }
 
     if (bestCnt > 1) {
+      // Paksa kolom bebas yang hanya bisa diisi oleh satu baris tersisa.
       const uint32_t uniqueCols = seenOnce & ~seenTwice;
       if (uniqueCols) {
         const uint32_t forcedBit = uniqueCols & -uniqueCols;
@@ -283,7 +271,6 @@ class HolesSolver {
     std::swap(remRows_[bestIdx], remRows_[rem - 1]);
   }
 
-  // ---- Mirror-symmetry fast path when H == 0 ----
   inline void recordHalf() {
     const size_t n = static_cast<size_t>(n_);
     if (!spilled_) {
@@ -404,7 +391,7 @@ class HolesSolver {
   }
 };
 
-}  // namespace
+}
 
 std::vector<std::vector<int>> solveHoles(int n, const std::vector<std::string>& grid) {
   return HolesSolver(n, grid).solve();

@@ -1,15 +1,3 @@
-// Kelompok 12 - Pre-placed N-Queens Solver (Zero-Doubling + Dual Unit-Prop Optimized)
-// Algorithm: Bitmask Backtracking with Dynamic Row-MRV, Forward Checking,
-//            Unique-Column Unit Propagation & Flat Exact-Reserve Output Buffer
-//
-// Optimizations:
-//   1. 3-op arbitrary-row attack query via shifted diagonal bitmasks:
-//        avail = allMask & ~(colMask | (d1Mask >> (n - 1 - r)) | (d2Mask >> r))
-//   2. Single-pass Forward Checking, Column-Cover check, and Unique-Column Unit Propagation
-//      (seenOnce & ~seenTwice detects any free column reachable by only 1 remaining row).
-//   3. Inline rem == 1 and rem == 2 base cases cut bottom recursion calls by >50%.
-//   4. Static flat uint8_t scratch buffer avoids mallocs during DFS and eliminates outer
-//      vector doubling peak (exact single reserve at return).
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -22,7 +10,7 @@
 namespace {
 
 constexpr long long kSnapshotEvery = 500;
-constexpr size_t kSolBufCap = 262144;  // 256 KB static .bss scratch (0 heap)
+constexpr size_t kSolBufCap = 262144;
 
 uint8_t g_solBuf[kSolBufCap];
 
@@ -52,6 +40,7 @@ class PreplacedSolver {
         continue;
       }
       const uint32_t bit = 1u << c;
+      // Indeks bit diagonal: d1 = c + (n - 1 - r), d2 = c + r.
       const uint32_t b1 = bit << (n_ - 1 - r);
       const uint32_t b2 = bit << r;
       if ((colMask & bit) || (d1Mask & b1) || (d2Mask & b2)) return {};
@@ -240,6 +229,7 @@ class PreplacedSolver {
     }
 
     if (bestCnt > 1) {
+      // Paksa kolom bebas yang hanya bisa diisi oleh satu baris tersisa.
       const uint32_t uniqueCols = seenOnce & ~seenTwice;
       if (uniqueCols) {
         const uint32_t forcedBit = uniqueCols & -uniqueCols;
@@ -269,7 +259,6 @@ class PreplacedSolver {
     std::swap(remRows_[bestIdx], remRows_[rem - 1]);
   }
 
-  // ---- Mirror-symmetry fast path when P == 0 ----
   inline void recordHalf() {
     const size_t n = static_cast<size_t>(n_);
     if (!spilled_) {
@@ -390,7 +379,7 @@ class PreplacedSolver {
   }
 };
 
-}  // namespace
+}
 
 std::vector<std::vector<int>> solvePreplaced(
     int n, const std::vector<std::pair<int, int>>& preplaced) {

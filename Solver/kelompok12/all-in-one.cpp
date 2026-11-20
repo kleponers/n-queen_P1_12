@@ -1,11 +1,3 @@
-// Kelompok 12 - Unified N-Queens Solver (All Four Problem Cases, Zero-Doubling Optimized)
-//
-// Single self-contained C++17 solver defining all four tester entry points:
-//   1. solveNQueens   - Bitmask Backtracking + Horizontal Mirror Symmetry + Flat Exact-Reserve Buffer
-//   2. solvePreplaced - 3-op Diagonal Bitshift + Dynamic MRV + Unique-Col Prop + Inline rem==2
-//   3. solveHoles     - Hall-Threshold Bitmask Kuhn + Dual Row-MRV / Unique-Col Prop + Inline rem==2
-//   4. solveWalled    - Zero-Temp-Heap O(V*N) Segment Graph + Bitset Components + Adaptive Warm-Start
-//                       + Active-Segment Tracking + Hybrid 5-Cover Clique B&B + Flat Exact-Reserve Buffer
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -23,13 +15,9 @@ using Board = std::vector<Cell>;
 
 constexpr long long kSnapshotEvery = 500;
 constexpr int kMaxCells = 192;
-constexpr size_t kFlatBufCap = 262144;  // 256 KB static .bss scratch (0 heap)
+constexpr size_t kFlatBufCap = 262144;
 
 uint8_t g_flatBuf[kFlatBufCap];
-
-// ============================================================================
-// 1. Shared Normal Mirror-Symmetry Core (Normal, P=0, H=0, W=0)
-// ============================================================================
 
 class NormalMirrorSolver {
  public:
@@ -263,10 +251,6 @@ class NormalMirrorSolver {
     }
   }
 };
-
-// ============================================================================
-// 2. Pre-placed N-Queens Solver
-// ============================================================================
 
 class PreplacedSolver {
  public:
@@ -509,10 +493,6 @@ class PreplacedSolver {
   }
 };
 
-// ============================================================================
-// 3. Holes N-Queens Solver
-// ============================================================================
-
 class HolesSolver {
  public:
   HolesSolver(int n, const std::vector<std::string>& grid)
@@ -541,6 +521,7 @@ class HolesSolver {
 
     if (colUnion != allMask_) return {};
     if (holeCount == 0) return NormalMirrorSolver(n_).solveCols();
+    // Teorema Hall: kegagalan matching saat semua baris/kolom tidak kosong butuh >= 2n - 2 lubang.
     if (holeCount >= 2 * n_ - 2 && !hasPerfectMatching()) return {};
 
     for (int r = 0; r < n_; ++r) {
@@ -768,10 +749,6 @@ class HolesSolver {
     std::swap(remRows_[bestIdx], remRows_[rem - 1]);
   }
 };
-
-// ============================================================================
-// 4. Walled N-Queens Solver (Zero-Temp-Heap Hybrid Clique-Cover B&B)
-// ============================================================================
 
 struct Bits64 {
   static constexpr int kMaxBits = 64;
@@ -1371,6 +1348,7 @@ class WalledComponentSolver {
     }
     if (placed + K < bestSize_) return;
 
+    // Urutkan klik dari terbesar agar klik terkecil di akhir (branching MRV optimal).
     constexpr int kMaxBucket = 16;
     int bucketHead[kMaxBucket + 1];
     int nextInBucket[kMaxV];
@@ -1678,7 +1656,7 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
   return result;
 }
 
-}  // namespace
+}
 
 std::vector<std::vector<int>> solveNQueens(int n) {
   return NormalMirrorSolver(n).solveCols();

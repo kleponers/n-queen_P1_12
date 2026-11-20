@@ -1,13 +1,3 @@
-// Kelompok 12 - Normal N-Queens Solver (Zero-Doubling Flat-Buffer Optimized)
-// Algorithm: Bitmask Backtracking with Horizontal Mirror Symmetry
-//
-// Optimizations:
-//   1. Horizontal mirror symmetry halves the search tree with zero duplicate generation
-//      (row 0 restricted to [0, n/2 - 1]; odd n also searches center column with row 1 < n/2).
-//   2. Last two rows (n - 2 and n - 1) are unrolled inline to eliminate bottom recursion overhead.
-//   3. Solutions discovered during DFS are written compactly as uint8_t bytes into a static
-//      scratch buffer (zero mallocs during recursion), then materialized once into an
-//      exact-capacity std::vector<std::vector<int>> (zero outer-vector doubling peak).
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -17,7 +7,7 @@
 namespace {
 
 constexpr long long kSnapshotEvery = 500;
-constexpr size_t kHalfBufCap = 262144;  // 256 KB static .bss scratch (0 heap)
+constexpr size_t kHalfBufCap = 262144;
 
 uint8_t g_halfBuf[kHalfBufCap];
 
@@ -165,16 +155,15 @@ class NormalSolver {
 
   template <bool Debug>
   void runSearch() {
+    // Simetri cermin: cari setengah kiri baris 0 (dan setengah kiri baris 1 untuk kolom tengah saat n ganjil).
     const int half = n_ >> 1;
 
-    // Half 1: row 0 in [0, half - 1]; mirrors cover [n - half, n - 1].
     for (int c0 = 0; c0 < half; ++c0) {
       const uint32_t bit0 = 1u << c0;
       cur_[0] = static_cast<uint8_t>(c0);
       dfs<Debug>(1, bit0, bit0 >> 1, bit0 << 1);
     }
 
-    // Half 2 (odd n): row 0 at center column, row 1 restricted to [0, half - 1].
     if (n_ & 1) {
       const uint32_t bit0 = 1u << half;
       cur_[0] = static_cast<uint8_t>(half);
@@ -192,7 +181,7 @@ class NormalSolver {
   }
 };
 
-}  // namespace
+}
 
 std::vector<std::vector<int>> solveNQueens(int n) {
   return NormalSolver(n).solve();

@@ -1,16 +1,3 @@
-// Kelompok 12 - Walled N-Queens Solver (Zero-Temp-Heap Optimized)
-// Algorithm: Segment-Decomposed Queen-Visibility Graph + Bitset Connected Components
-//            + Adaptive Greedy/1-for-2 Warm-Start + Active-Segment Tracking
-//            + Hybrid 5-Cover Clique-Cover Branch-and-Bound (All-MIS)
-//
-// Key Performance & Memory Optimizations:
-//   1. Zero temporary heap allocations during graph build, component decomposition,
-//      warm-start, and B&B search (all working structures live on stack / static scratch).
-//   2. Flat static optimal-board buffer eliminates suboptimal heap churn and outer
-//      std::vector doubling; final std::vector<Board> is reserved once to exact size.
-//   3. O(V * N) segment-to-bitset adjacency build (replaces O(V^2) pairwise checks).
-//   4. Active-segment bitmasks pruned down recursion avoid rescanning dead segments.
-//   5. O(1) fast paths for |P| <= 2, isolated vertices, pure cliques, and W == 0.
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -28,14 +15,9 @@ using Board = std::vector<Cell>;
 
 constexpr long long kSnapshotEvery = 500;
 constexpr int kMaxCells = 192;
-constexpr size_t kFlatCellBufCap = 262144;  // 256 KB static .bss scratch (zero heap)
+constexpr size_t kFlatCellBufCap = 262144;
 
-// Shared static flat buffer for recording optimal boards (r, c) byte pairs before
-// materializing the exact-sized return vector. Falls back cleanly if exceeded.
 uint8_t g_flatCells[kFlatCellBufCap];
-
-// ---- Fixed-width register-friendly bitsets (64 / 128 / 192 bits) ----
-// Trivially default-constructible so stack arrays do not trigger multi-KB memset on entry.
 
 struct Bits64 {
   static constexpr int kMaxBits = 64;
@@ -164,8 +146,6 @@ struct VertexInfo {
   uint8_t seg[4];
 };
 
-// ---- Exact All-MIS Component Solver (Zero Temp Heap) ----
-
 template <typename Bits>
 class ComponentSolver {
  public:
@@ -176,7 +156,7 @@ class ComponentSolver {
   ComponentSolver(const VertexInfo* allVerts, const Bits192* globalAdj,
                   const int totalGlobalSegs[4], Bits192 compMask, bool recordSnapshots)
       : recordSnapshots_(recordSnapshots) {
-    // Extract component vertices and their degrees in O(m).
+
     uint8_t globalIds[kMaxV];
     uint8_t deg[kMaxV];
     m_ = 0;
@@ -189,7 +169,6 @@ class ComponentSolver {
       ++m_;
     }
 
-    // Order vertices by ascending degree in G (Welsh-Powell heuristic for complement coloring).
     uint8_t perm[kMaxV];
     for (int i = 0; i < m_; ++i) perm[i] = static_cast<uint8_t>(i);
     std::sort(perm, perm + m_, [&](uint8_t a, uint8_t b) {
@@ -210,7 +189,6 @@ class ComponentSolver {
       adj_[i].set(i);
     }
 
-    // Build component-local segment clique covers & adjacency bitsets in O(m) per direction.
     int segMap[kMaxCells];
     for (int d = 0; d < 4; ++d) {
       const int lim = totalGlobalSegs[d];
@@ -302,7 +280,6 @@ class ComponentSolver {
   int segCount_[4];
   SegBits initActiveSeg_[4];
 
-  // Shared scratch buffers across recursion (overwritten before recursing).
   Bits greedyCliques_[kMaxV];
   uint8_t greedySizes_[kMaxV];
   Bits chosenCliques_[kMaxV];
@@ -322,7 +299,6 @@ class ComponentSolver {
     return state;
   }
 
-  // Adaptive deterministic minimum-degree greedy + 1-for-2 swap polish.
   int computeWarmStartLowerBound() const {
     const int trials = (m_ <= 24) ? 1 : (m_ <= 64) ? 2 : 16;
     uint32_t rng = 0x243F6A88u ^ static_cast<uint32_t>(m_ * 2654435761u);
@@ -510,7 +486,6 @@ class ComponentSolver {
     const int need = bestSize_ - placed;
     if (remVerts < need) return;
 
-    // O(1) fast paths for tiny remaining subgraphs (|P| == 1 or |P| == 2).
     if (remVerts == 1) {
       cur_[placed] = static_cast<uint8_t>(P.lsb());
       recordBoard<Debug>(placed + 1, "optimal board");
@@ -534,7 +509,6 @@ class ComponentSolver {
       return;
     }
 
-    // 1. Evaluate all 4 structural segment clique covers using active-segment bitmasks.
     SegBits nextActive[4];
     int bestDir = 0;
     int structK = kMaxV + 1;
@@ -571,15 +545,13 @@ class ComponentSolver {
       }
     }
 
-    // Tight zero-slack unit propagation: if an exact clique cover has size == need
-    // and contains a size-1 clique {v}, then v MUST be chosen in every optimal extension.
+    // Propagasi paksa: klik 1-sel pada exact cover berukuran == need wajib dipilih.
     if (structK == need && forcedUnitV >= 0) {
       cur_[placed] = static_cast<uint8_t>(forcedUnitV);
       dfs<Debug>(placed + 1, P & nonAdj_[forcedUnitV], nextActive);
       return;
     }
 
-    // 2. Greedy bitset clique cover (packs 2x2 / cross-line cliques into single cliques).
     int greedyK = 0;
     int greedyMinSz = kMaxV + 1;
     {
@@ -604,7 +576,6 @@ class ComponentSolver {
     }
     if (greedyK < need) return;
 
-    // 3. Select the tightest clique cover (fewest cliques; tie-break by smallest MRV clique).
     int K = 0;
     const bool useGreedy =
         (greedyK < structK) || (greedyK == structK && greedyMinSz <= structMinSz);
@@ -626,7 +597,6 @@ class ComponentSolver {
       }
     }
 
-    // 4. Forced isolated-vertex reduction: degree-0 vertices in P belong to every MIS.
     int writeIdx = 0;
     for (int i = 0; i < K; ++i) {
       if (chosenSizes_[i] == 1) {
@@ -649,8 +619,7 @@ class ComponentSolver {
     }
     if (placed + K < bestSize_) return;
 
-    // 5. Bucket-sort cliques in descending size so smallest cliques sit at the end of order[]
-    //    (optimal MRV; zero skip branches whenever placed + K == bestSize_).
+    // Urutkan klik dari terbesar agar klik terkecil di akhir (branching MRV optimal).
     constexpr int kMaxBucket = 16;
     int bucketHead[kMaxBucket + 1];
     int nextInBucket[kMaxV];
@@ -682,7 +651,6 @@ class ComponentSolver {
       }
     }
 
-    // 6. Branch backwards from highest bound (smallest cliques) down to lowest.
     Bits prefix = P;
     for (int i = mOrder - 1; i >= 0; --i) {
       if (placed + static_cast<int>(bound[i]) < bestSize_) break;
@@ -693,8 +661,6 @@ class ComponentSolver {
     }
   }
 };
-
-// ---- Mirror-symmetry Normal fast path for W == 0 (N >= 4) ----
 
 class NormalWalledFastPath {
  public:
@@ -798,8 +764,6 @@ class NormalWalledFastPath {
   }
 };
 
-// ---- Top-Level Orchestrator (Zero Temp Heap for Graph & Components) ----
-
 std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) {
   if (n <= 0 || static_cast<int>(grid.size()) != n) return {};
   for (int r = 0; r < n; ++r) {
@@ -835,7 +799,6 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
     return NormalWalledFastPath(n).solve();
   }
 
-  // Build 4 segment partitions and closed-neighborhood bitsets in O(V * N).
   Bits192 globalAdj[kMaxCells];
   Bits192 allGlobalBits{};
   for (int i = 0; i < freeCount; ++i) {
@@ -860,7 +823,6 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
     }
   };
 
-  // 0: Row segments
   for (int r = 0; r < n; ++r) {
     int len = 0;
     for (int c = 0; c < n; ++c) {
@@ -875,7 +837,6 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
     flushRun(0, len);
   }
 
-  // 1: Column segments
   for (int c = 0; c < n; ++c) {
     int len = 0;
     for (int r = 0; r < n; ++r) {
@@ -890,7 +851,6 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
     flushRun(1, len);
   }
 
-  // 2: Main diagonals (r - c = const)
   for (int diff = -(n - 1); diff <= n - 1; ++diff) {
     int r = diff >= 0 ? diff : 0;
     int c = diff >= 0 ? 0 : -diff;
@@ -909,7 +869,6 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
     flushRun(2, len);
   }
 
-  // 3: Anti-diagonals (r + c = const)
   for (int sum = 0; sum <= 2 * (n - 1); ++sum) {
     int r = sum < n ? 0 : sum - (n - 1);
     int c = sum - r;
@@ -928,7 +887,6 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
     flushRun(3, len);
   }
 
-  // Zero-heap Bitset Connected Component Decomposition.
   uint8_t forcedR[kMaxCells];
   uint8_t forcedC[kMaxCells];
   int forcedCount = 0;
@@ -1011,7 +969,6 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
     return sol;
   }
 
-  // Multi-component case: solve complex components, combine with forced queens & clique choices.
   std::vector<std::vector<Board>> compSolutions;
   compSolutions.reserve(static_cast<size_t>(cliqueCompCount + complexCompCount));
 
@@ -1076,7 +1033,7 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
   return result;
 }
 
-}  // namespace
+}
 
 std::vector<std::vector<std::pair<int, int>>> solveWalled(
     int n, const std::vector<std::string>& grid) {
