@@ -3,4 +3,3 @@ dist/
 Solver/dist/
 *.log
 .DS_Store
-.vscode/
