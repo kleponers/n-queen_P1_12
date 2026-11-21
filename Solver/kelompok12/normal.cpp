@@ -41,18 +41,15 @@ class NormalSolver {
     std::vector<std::vector<int>> out;
     out.reserve(halfCount_ * 2);
     const int n = n_;
-    const int nMinus1 = n - 1;
+    const uint8_t nMinus1 = static_cast<uint8_t>(n - 1);
     const bool debug = snapshotsEnabled();
+    uint8_t mir[32];
 
     for (size_t i = 0; i < halfCount_; ++i) {
       const uint8_t* src = g_halfBuf + i * static_cast<size_t>(n);
-      out.emplace_back(static_cast<size_t>(n));
-      int* dstA = out.back().data();
-      for (int r = 0; r < n; ++r) dstA[r] = static_cast<int>(src[r]);
-
-      out.emplace_back(static_cast<size_t>(n));
-      int* dstB = out.back().data();
-      for (int r = 0; r < n; ++r) dstB[r] = nMinus1 - static_cast<int>(src[r]);
+      out.emplace_back(src, src + n);
+      for (int r = 0; r < n; ++r) mir[r] = nMinus1 - src[r];
+      out.emplace_back(mir, mir + n);
 
       if (debug) {
         snapshot(nq::queensOf(out[out.size() - 2]), "solution " + std::to_string(out.size() - 1));
@@ -73,16 +70,14 @@ class NormalSolver {
 
   void spillToVector() {
     const int n = n_;
-    const int nMinus1 = n - 1;
+    const uint8_t nMinus1 = static_cast<uint8_t>(n - 1);
+    uint8_t mir[32];
     spilledSols_.reserve(halfCount_ * 2 + 64);
     for (size_t i = 0; i < halfCount_; ++i) {
       const uint8_t* src = g_halfBuf + i * static_cast<size_t>(n);
-      spilledSols_.emplace_back(static_cast<size_t>(n));
-      int* a = spilledSols_.back().data();
-      for (int r = 0; r < n; ++r) a[r] = static_cast<int>(src[r]);
-      spilledSols_.emplace_back(static_cast<size_t>(n));
-      int* b = spilledSols_.back().data();
-      for (int r = 0; r < n; ++r) b[r] = nMinus1 - static_cast<int>(src[r]);
+      spilledSols_.emplace_back(src, src + n);
+      for (int r = 0; r < n; ++r) mir[r] = nMinus1 - src[r];
+      spilledSols_.emplace_back(mir, mir + n);
     }
     spilled_ = true;
     halfCount_ = 0;
@@ -99,13 +94,11 @@ class NormalSolver {
       }
       spillToVector();
     }
-    spilledSols_.emplace_back(n);
-    int* a = spilledSols_.back().data();
-    for (int r = 0; r < n_; ++r) a[r] = static_cast<int>(cur_[r]);
-    spilledSols_.emplace_back(n);
-    int* b = spilledSols_.back().data();
-    const int nMinus1 = n_ - 1;
-    for (int r = 0; r < n_; ++r) b[r] = nMinus1 - static_cast<int>(cur_[r]);
+    uint8_t mir[32];
+    const uint8_t nMinus1 = static_cast<uint8_t>(n_ - 1);
+    for (int r = 0; r < n_; ++r) mir[r] = nMinus1 - cur_[r];
+    spilledSols_.emplace_back(cur_, cur_ + n_);
+    spilledSols_.emplace_back(mir, mir + n_);
   }
 
   template <bool Debug>
