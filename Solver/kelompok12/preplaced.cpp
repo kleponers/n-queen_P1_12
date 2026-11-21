@@ -92,9 +92,7 @@ class PreplacedSolver {
     spilledSols_.reserve(solCount_ + 64);
     for (size_t i = 0; i < solCount_; ++i) {
       const uint8_t* src = g_solBuf + i * n;
-      spilledSols_.emplace_back(n);
-      int* dst = spilledSols_.back().data();
-      for (int r = 0; r < n_; ++r) dst[r] = static_cast<int>(src[r]);
+      spilledSols_.emplace_back(src, src + n);
     }
     spilled_ = true;
     solCount_ = 0;
@@ -132,9 +130,7 @@ class PreplacedSolver {
     const size_t n = static_cast<size_t>(n_);
     for (size_t i = 0; i < solCount_; ++i) {
       const uint8_t* src = g_solBuf + i * n;
-      out.emplace_back(n);
-      int* dst = out.back().data();
-      for (int r = 0; r < n_; ++r) dst[r] = static_cast<int>(src[r]);
+      out.emplace_back(src, src + n);
     }
     return out;
   }
@@ -193,12 +189,11 @@ class PreplacedSolver {
       return;
     }
 
-    uint32_t availBuf[32];
+    // Dynamic MRV + forward checking + validasi semua kolom bebas masih terjangkau.
     int bestIdx = 0;
     int bestCnt = 33;
     uint32_t bestAvail = 0;
-    uint32_t seenOnce = 0;
-    uint32_t seenTwice = 0;
+    uint32_t coveredCols = colMask;
 
     for (int i = 0; i < rem; ++i) {
       const int r = remRows_[i];
@@ -210,9 +205,7 @@ class PreplacedSolver {
         }
         return;
       }
-      availBuf[i] = avail;
-      seenTwice |= (seenOnce & avail);
-      seenOnce |= avail;
+      coveredCols |= avail;
       const int cnt = __builtin_popcount(avail);
       if (cnt < bestCnt) {
         bestCnt = cnt;
@@ -221,26 +214,11 @@ class PreplacedSolver {
       }
     }
 
-    if ((seenOnce | colMask) != allMask_) {
+    if (coveredCols != allMask_) {
       if constexpr (Debug) {
         recordDeadEnd("pruned: an unassigned column has no reachable row");
       }
       return;
-    }
-
-    if (bestCnt > 1) {
-      // Paksa kolom bebas yang hanya bisa diisi oleh satu baris tersisa.
-      const uint32_t uniqueCols = seenOnce & ~seenTwice;
-      if (uniqueCols) {
-        const uint32_t forcedBit = uniqueCols & -uniqueCols;
-        for (int i = 0; i < rem; ++i) {
-          if (availBuf[i] & forcedBit) {
-            bestIdx = i;
-            bestAvail = forcedBit;
-            break;
-          }
-        }
-      }
     }
 
     const int r = remRows_[bestIdx];
@@ -270,23 +248,21 @@ class PreplacedSolver {
       }
       spilled_ = true;
       spilledSols_.reserve(solCount_ * 2 + 64);
-      const int nMinus1 = n_ - 1;
+      const uint8_t nMinus1 = static_cast<uint8_t>(n_ - 1);
+      uint8_t mir[32];
       for (size_t i = 0; i < solCount_; ++i) {
         const uint8_t* src = g_solBuf + i * n;
-        spilledSols_.emplace_back(n);
-        int* a = spilledSols_.back().data();
-        for (int r = 0; r < n_; ++r) a[r] = static_cast<int>(src[r]);
-        spilledSols_.emplace_back(n);
-        int* b = spilledSols_.back().data();
-        for (int r = 0; r < n_; ++r) b[r] = nMinus1 - static_cast<int>(src[r]);
+        spilledSols_.emplace_back(src, src + n);
+        for (int r = 0; r < n_; ++r) mir[r] = nMinus1 - src[r];
+        spilledSols_.emplace_back(mir, mir + n);
       }
       solCount_ = 0;
     }
-    spilledSols_.emplace_back(cur_, cur_ + n_);
-    spilledSols_.emplace_back(n);
-    int* b = spilledSols_.back().data();
+    int mir[32];
     const int nMinus1 = n_ - 1;
-    for (int r = 0; r < n_; ++r) b[r] = nMinus1 - cur_[r];
+    for (int r = 0; r < n_; ++r) mir[r] = nMinus1 - cur_[r];
+    spilledSols_.emplace_back(cur_, cur_ + n_);
+    spilledSols_.emplace_back(mir, mir + n_);
   }
 
   void dfsNormal(int row, uint32_t cols, uint32_t dLeft, uint32_t dRight) {
@@ -360,16 +336,14 @@ class PreplacedSolver {
     std::vector<std::vector<int>> out;
     out.reserve(solCount_ * 2);
     const size_t n = static_cast<size_t>(n_);
-    const int nMinus1 = n_ - 1;
+    const uint8_t nMinus1 = static_cast<uint8_t>(n_ - 1);
     const bool debug = snapshotsEnabled();
+    uint8_t mir[32];
     for (size_t i = 0; i < solCount_; ++i) {
       const uint8_t* src = g_solBuf + i * n;
-      out.emplace_back(n);
-      int* a = out.back().data();
-      for (int r = 0; r < n_; ++r) a[r] = static_cast<int>(src[r]);
-      out.emplace_back(n);
-      int* b = out.back().data();
-      for (int r = 0; r < n_; ++r) b[r] = nMinus1 - static_cast<int>(src[r]);
+      out.emplace_back(src, src + n);
+      for (int r = 0; r < n_; ++r) mir[r] = nMinus1 - src[r];
+      out.emplace_back(mir, mir + n);
       if (debug) {
         snapshot(nq::queensOf(out[out.size() - 2]), "solution " + std::to_string(out.size() - 1));
         snapshot(nq::queensOf(out.back()), "solution " + std::to_string(out.size()) + " (mirror)");
