@@ -14,13 +14,19 @@ using Cell = std::pair<int, int>;
 using Board = std::vector<Cell>;
 
 constexpr long long kSnapshotEvery = 500;
+constexpr int kMaxN = 16;
 constexpr int kMaxCells = 192;
+constexpr int kFundCap = 2048;
 constexpr size_t kPoolCap = 1u << 22;
-constexpr size_t kHalfBufCap = 262144;
+
+struct Fundamental {
+  uint8_t cols[kMaxN];
+  uint8_t mask;
+};
 
 uint8_t g_pool[kPoolCap];
 size_t g_poolUsed = 0;
-uint8_t g_halfBuf[kHalfBufCap];
+Fundamental g_fundBuf[kFundCap];
 
 struct Bits64 {
   static constexpr int kMaxBits = 64;
@@ -34,6 +40,8 @@ struct Bits64 {
   inline bool test(int i) const { return (a >> i) & 1ULL; }
   inline int lsb() const { return __builtin_ctzll(a); }
   inline int popcount() const { return __builtin_popcountll(a); }
+  inline bool hasSingleBit() const { return a != 0 && (a & (a - 1ULL)) == 0; }
+  inline bool intersects(const Bits64& o) const { return (a & o.a) != 0; }
 
   inline Bits64 operator&(const Bits64& o) const { return {a & o.a}; }
   inline Bits64 operator|(const Bits64& o) const { return {a | o.a}; }
@@ -57,20 +65,20 @@ struct Bits128 {
   inline bool empty() const { return (a | b) == 0; }
   inline bool any() const { return (a | b) != 0; }
   inline void set(int i) {
-    if (i < 64)
-      a |= (1ULL << i);
-    else
-      b |= (1ULL << (i - 64));
+    if (i < 64) a |= (1ULL << i);
+    else b |= (1ULL << (i - 64));
   }
   inline void clear(int i) {
-    if (i < 64)
-      a &= ~(1ULL << i);
-    else
-      b &= ~(1ULL << (i - 64));
+    if (i < 64) a &= ~(1ULL << i);
+    else b &= ~(1ULL << (i - 64));
   }
   inline bool test(int i) const { return i < 64 ? ((a >> i) & 1ULL) : ((b >> (i - 64)) & 1ULL); }
   inline int lsb() const { return a ? __builtin_ctzll(a) : 64 + __builtin_ctzll(b); }
   inline int popcount() const { return __builtin_popcountll(a) + __builtin_popcountll(b); }
+  inline bool hasSingleBit() const {
+    return (a && !b && (a & (a - 1ULL)) == 0) || (!a && b && (b & (b - 1ULL)) == 0);
+  }
+  inline bool intersects(const Bits128& o) const { return ((a & o.a) | (b & o.b)) != 0; }
 
   inline Bits128 operator&(const Bits128& o) const { return {a & o.a, b & o.b}; }
   inline Bits128 operator|(const Bits128& o) const { return {a | o.a, b | o.b}; }
@@ -96,20 +104,14 @@ struct Bits192 {
   inline bool empty() const { return (a | b | c) == 0; }
   inline bool any() const { return (a | b | c) != 0; }
   inline void set(int i) {
-    if (i < 64)
-      a |= (1ULL << i);
-    else if (i < 128)
-      b |= (1ULL << (i - 64));
-    else
-      c |= (1ULL << (i - 128));
+    if (i < 64) a |= (1ULL << i);
+    else if (i < 128) b |= (1ULL << (i - 64));
+    else c |= (1ULL << (i - 128));
   }
   inline void clear(int i) {
-    if (i < 64)
-      a &= ~(1ULL << i);
-    else if (i < 128)
-      b &= ~(1ULL << (i - 64));
-    else
-      c &= ~(1ULL << (i - 128));
+    if (i < 64) a &= ~(1ULL << i);
+    else if (i < 128) b &= ~(1ULL << (i - 64));
+    else c &= ~(1ULL << (i - 128));
   }
   inline bool test(int i) const {
     if (i < 64) return (a >> i) & 1ULL;
@@ -123,6 +125,15 @@ struct Bits192 {
   }
   inline int popcount() const {
     return __builtin_popcountll(a) + __builtin_popcountll(b) + __builtin_popcountll(c);
+  }
+  inline bool hasSingleBit() const {
+    const int nz = (a != 0) + (b != 0) + (c != 0);
+    if (nz != 1) return false;
+    const uint64_t x = a ? a : (b ? b : c);
+    return (x & (x - 1ULL)) == 0;
+  }
+  inline bool intersects(const Bits192& o) const {
+    return ((a & o.a) | (b & o.b) | (c & o.c)) != 0;
   }
 
   inline Bits192 operator&(const Bits192& o) const { return {a & o.a, b & o.b, c & o.c}; }
@@ -171,7 +182,7 @@ class ComponentSolver {
     uint8_t deg[kMaxV];
     m_ = 0;
     Bits192 it = compMask;
-    while (!it.empty()) {
+    while (it.any()) {
       const int gId = it.lsb();
       it.clear(gId);
       globalIds[m_] = static_cast<uint8_t>(gId);
@@ -200,65 +211,88 @@ class ComponentSolver {
     }
 
     int segMap[kMaxCells];
+    int allSegCnt[4];
     for (int d = 0; d < 4; ++d) {
       const int lim = totalGlobalSegs[d];
       for (int s = 0; s < lim; ++s) segMap[s] = -1;
-      segCount_[d] = 0;
-      initActiveSeg_[d] = SegBits::zero();
+      int sc = 0;
+      for (int i = 0; i < m_; ++i) {
+        const int gSeg = allVerts[globalIds[perm[i]]].seg[d];
+        if (segMap[gSeg] < 0) segMap[gSeg] = sc++;
+      }
+      allSegCnt[d] = sc;
+    }
 
+    int dirOrd[4] = {0, 1, 2, 3};
+    std::sort(dirOrd, dirOrd + 4, [&](int a, int b) { return allSegCnt[a] < allSegCnt[b]; });
+
+    for (int k = 0; k < 2; ++k) {
+      const int d = dirOrd[k];
+      const int lim = totalGlobalSegs[d];
+      for (int s = 0; s < lim; ++s) segMap[s] = -1;
+      segCount_[k] = 0;
+      initActiveSeg_[k] = SegBits::zero();
       for (int i = 0; i < m_; ++i) {
         const int gSeg = allVerts[globalIds[perm[i]]].seg[d];
         int localSeg = segMap[gSeg];
         if (localSeg < 0) {
-          localSeg = segCount_[d]++;
+          localSeg = segCount_[k]++;
           segMap[gSeg] = localSeg;
-          segMasks_[d][localSeg] = Bits::zero();
-          initActiveSeg_[d].set(localSeg);
+          segMasks_[k][localSeg] = Bits::zero();
+          initActiveSeg_[k].set(localSeg);
         }
-        segMasks_[d][localSeg].set(i);
+        segMasks_[k][localSeg].set(i);
       }
+    }
 
-      for (int s = 0; s < segCount_[d]; ++s) {
-        Bits tmp = segMasks_[d][s];
-        while (!tmp.empty()) {
+    for (int d = 0; d < 4; ++d) {
+      const int lim = totalGlobalSegs[d];
+      for (int s = 0; s < lim; ++s) segMap[s] = -1;
+      Bits tmpSeg[kMaxSegs];
+      int sc = 0;
+      for (int i = 0; i < m_; ++i) {
+        const int gSeg = allVerts[globalIds[perm[i]]].seg[d];
+        int localSeg = segMap[gSeg];
+        if (localSeg < 0) {
+          localSeg = sc++;
+          segMap[gSeg] = localSeg;
+          tmpSeg[localSeg] = Bits::zero();
+        }
+        tmpSeg[localSeg].set(i);
+      }
+      for (int s = 0; s < sc; ++s) {
+        Bits tmp = tmpSeg[s];
+        while (tmp.any()) {
           const int u = tmp.lsb();
           tmp.clear(u);
-          adj_[u] |= segMasks_[d][s];
+          adj_[u] |= tmpSeg[s];
         }
       }
     }
 
     for (int i = 0; i < m_; ++i) {
+      conflict_[i] = adj_[i];
+      conflict_[i].clear(i);
       nonAdj_[i] = allBits_ & (~adj_[i]);
     }
   }
 
   void solveInto(CompOut& out) {
     best_ = computeWarmStartLowerBound();
-    ub_ = computeRootUpperBound();
-
-    // Fase 1: cari nilai alpha eksak dengan pruning ketat target = best + 1.
-    if (best_ < ub_) {
-      target_ = best_ + 1;
-      stop_ = false;
-      dfs<false, false>(0, allBits_, initActiveSeg_);
-    }
-
-    // Fase 2: enumerasi seluruh papan optimal berukuran tepat alpha ke static pool.
     out.q = best_;
     out.off = g_poolUsed;
     out.count = 0;
     out.spilled = false;
     out.spill.clear();
     out_ = &out;
-    target_ = best_;
-    stop_ = false;
 
+    // Pencarian tunggal BBMCX + 2 arah segmen terketat + rollback O(1) di static pool.
     if (recordSnapshots_) {
-      dfs<true, true>(0, allBits_, initActiveSeg_);
+      expand<true>(0, allBits_, initActiveSeg_[0], initActiveSeg_[1]);
     } else {
-      dfs<false, true>(0, allBits_, initActiveSeg_);
+      expand<false>(0, allBits_, initActiveSeg_[0], initActiveSeg_[1]);
     }
+    out.q = best_;
   }
 
  private:
@@ -268,99 +302,73 @@ class ComponentSolver {
   uint8_t coordR_[kMaxV];
   uint8_t coordC_[kMaxV];
   Bits adj_[kMaxV];
+  Bits conflict_[kMaxV];
   Bits nonAdj_[kMaxV];
-  Bits segMasks_[4][kMaxSegs];
-  int segCount_[4];
-  SegBits initActiveSeg_[4];
-
-  Bits chosenCliques_[kMaxV];
-  uint8_t chosenSizes_[kMaxV];
+  Bits segMasks_[2][kMaxSegs];
+  int segCount_[2];
+  SegBits initActiveSeg_[2];
 
   uint8_t cur_[kMaxV];
   int best_ = 0;
-  int ub_ = 0;
-  int target_ = 0;
-  bool stop_ = false;
   long long snapCounter_ = 0;
   CompOut* out_ = nullptr;
 
-  static inline uint32_t xorshift32(uint32_t& state) {
-    state ^= state << 13;
-    state ^= state >> 17;
-    state ^= state << 5;
-    return state;
-  }
-
-  int computeRootUpperBound() const {
-    int ub = segCount_[0];
-    for (int d = 1; d < 4; ++d) {
-      if (segCount_[d] < ub) ub = segCount_[d];
-    }
-    int gK = 0;
-    Bits rem = allBits_;
-    while (!rem.empty()) {
-      Bits avail = rem;
-      while (!avail.empty()) {
-        const int v = avail.lsb();
-        avail.clear(v);
-        rem.clear(v);
-        avail &= adj_[v];
-      }
-      ++gK;
-      if (gK >= ub) return ub;
-    }
-    return gK;
-  }
-
   int computeWarmStartLowerBound() const {
-    const int trials = (m_ <= 96) ? 1 : 3;
-    uint32_t rng = 0x243F6A88u ^ static_cast<uint32_t>(m_ * 2654435761u);
+    const int segUB = std::min(segCount_[0], segCount_[1]);
+    const int maxStarts = (m_ <= 84) ? 0 : 3;
 
     int bestSz = 0;
     uint8_t chosen[kMaxV];
     uint8_t bestChosen[kMaxV];
 
-    for (int t = 0; t < trials; ++t) {
+    auto runGreedy = [&](int forcedFirst) -> int {
       Bits rem = allBits_;
       int sz = 0;
-
-      while (!rem.empty()) {
+      if (forcedFirst >= 0) {
+        chosen[sz++] = static_cast<uint8_t>(forcedFirst);
+        rem &= nonAdj_[forcedFirst];
+      }
+      while (rem.any()) {
         int bestV = -1;
         int bestDeg = kMaxV + 1;
-        int ties = 0;
         Bits it = rem;
-        while (!it.empty()) {
+        while (it.any()) {
           const int v = it.lsb();
           it.clear(v);
-          const int d = (adj_[v] & rem).popcount();
+          const int d = (conflict_[v] & rem).popcount();
           if (d < bestDeg) {
             bestDeg = d;
             bestV = v;
-            ties = 1;
-          } else if (d == bestDeg && t > 0) {
-            ++ties;
-            if ((xorshift32(rng) % static_cast<uint32_t>(ties)) == 0) bestV = v;
+            if (d == 0) break;
           }
         }
         chosen[sz++] = static_cast<uint8_t>(bestV);
         rem &= nonAdj_[bestV];
       }
+      return sz;
+    };
 
-      if (sz > bestSz) {
-        bestSz = sz;
-        if (m_ > 96) {
+    bestSz = runGreedy(-1);
+    if (bestSz >= segUB) return bestSz;
+    if (m_ > 84) {
+      for (int i = 0; i < bestSz; ++i) bestChosen[i] = chosen[i];
+      const int lim = std::min(m_, maxStarts);
+      for (int s = 0; s < lim; ++s) {
+        const int sz = runGreedy(s);
+        if (sz > bestSz) {
+          bestSz = sz;
           for (int i = 0; i < sz; ++i) bestChosen[i] = chosen[i];
+          if (bestSz >= segUB) return bestSz;
         }
       }
     }
-
-    if (m_ <= 96 || bestSz == 0) return bestSz;
+    if (m_ <= 84 || bestSz == 0) return bestSz;
 
     uint8_t coverCnt[kMaxV];
     for (int i = 0; i < m_; ++i) coverCnt[i] = 0;
     for (int i = 0; i < bestSz; ++i) {
       Bits att = adj_[bestChosen[i]];
-      while (!att.empty()) {
+      while (att.any()) {
         const int u = att.lsb();
         att.clear(u);
         ++coverCnt[u];
@@ -368,14 +376,13 @@ class ComponentSolver {
     }
 
     bool improved = true;
-    while (improved) {
+    while (improved && bestSz < segUB) {
       improved = false;
       for (int idx = 0; idx < bestSz; ++idx) {
         const int u = bestChosen[idx];
         Bits excl = Bits::zero();
-        Bits nb = adj_[u];
-        nb.clear(u);
-        while (!nb.empty()) {
+        Bits nb = conflict_[u];
+        while (nb.any()) {
           const int x = nb.lsb();
           nb.clear(x);
           if (coverCnt[x] == 1) excl.set(x);
@@ -384,7 +391,7 @@ class ComponentSolver {
 
         int rx = -1, ry = -1;
         Bits it = excl;
-        while (!it.empty()) {
+        while (it.any()) {
           const int x = it.lsb();
           it.clear(x);
           Bits compat = excl & nonAdj_[x];
@@ -396,7 +403,7 @@ class ComponentSolver {
         }
         if (rx >= 0) {
           Bits dec = adj_[u];
-          while (!dec.empty()) {
+          while (dec.any()) {
             const int w = dec.lsb();
             dec.clear(w);
             --coverCnt[w];
@@ -404,16 +411,28 @@ class ComponentSolver {
           bestChosen[idx] = static_cast<uint8_t>(rx);
           bestChosen[bestSz++] = static_cast<uint8_t>(ry);
           Bits inc1 = adj_[rx];
-          while (!inc1.empty()) {
+          while (inc1.any()) {
             const int w = inc1.lsb();
             inc1.clear(w);
             ++coverCnt[w];
           }
           Bits inc2 = adj_[ry];
-          while (!inc2.empty()) {
+          while (inc2.any()) {
             const int w = inc2.lsb();
             inc2.clear(w);
             ++coverCnt[w];
+          }
+          Bits ext = excl & nonAdj_[rx] & nonAdj_[ry];
+          while (ext.any()) {
+            const int e = ext.lsb();
+            bestChosen[bestSz++] = static_cast<uint8_t>(e);
+            ext &= nonAdj_[e];
+            Bits ince = adj_[e];
+            while (ince.any()) {
+              const int w = ince.lsb();
+              ince.clear(w);
+              ++coverCnt[w];
+            }
           }
           improved = true;
           break;
@@ -423,349 +442,557 @@ class ComponentSolver {
     return bestSz;
   }
 
+  inline void resetBest(int newBest) {
+    best_ = newBest;
+    CompOut& out = *out_;
+    out.q = newBest;
+    out.count = 0;
+    out.spilled = false;
+    out.spill.clear();
+    g_poolUsed = out.off;
+  }
+
   void spillComponentPool() {
     CompOut& out = *out_;
-    const int q = out.q;
+    const int q = best_;
     const size_t stride = static_cast<size_t>(q) * 2;
     out.spill.reserve(out.count + 64);
+    Cell buf[kMaxCells];
     for (size_t i = 0; i < out.count; ++i) {
-      out.spill.emplace_back();
-      Board& b = out.spill.back();
-      b.reserve(static_cast<size_t>(q));
       const uint8_t* ptr = g_pool + out.off + i * stride;
       for (int k = 0; k < q; ++k) {
-        b.emplace_back(static_cast<int>(ptr[2 * k]), static_cast<int>(ptr[2 * k + 1]));
+        buf[k] = {static_cast<int>(ptr[2 * k]), static_cast<int>(ptr[2 * k + 1])};
       }
+      out.spill.emplace_back(buf, buf + q);
     }
     g_poolUsed = out.off;
     out.spilled = true;
     out.count = 0;
   }
 
-  template <bool Debug, bool Enum>
-  inline void onLeaf(int placed) {
-    if constexpr (!Enum) {
-      if (placed > best_) {
-        best_ = placed;
-        target_ = best_ + 1;
-        if (best_ >= ub_) stop_ = true;
+  template <bool Debug>
+  inline void recordBoard(int placed) {
+    if (placed > best_) resetBest(placed);
+    CompOut& out = *out_;
+    if constexpr (Debug) {
+      if (++snapCounter_ <= 50 || snapCounter_ % kSnapshotEvery == 0) {
+        Cell buf[kMaxCells];
+        for (int i = 0; i < placed; ++i) buf[i] = {coordR_[cur_[i]], coordC_[cur_[i]]};
+        snapshot(Board(buf, buf + placed), "optimal board " + std::to_string(snapCounter_) +
+                                               ": " + std::to_string(placed) + " queens");
       }
-    } else {
-      if (placed != target_) return;
-      CompOut& out = *out_;
-      if constexpr (Debug) {
-        if (++snapCounter_ <= 50 || snapCounter_ % kSnapshotEvery == 0) {
-          Board b;
-          b.reserve(static_cast<size_t>(placed));
-          for (int i = 0; i < placed; ++i) b.emplace_back(coordR_[cur_[i]], coordC_[cur_[i]]);
-          snapshot(b, "optimal board " + std::to_string(snapCounter_) + ": " +
-                          std::to_string(placed) + " queens");
-        }
-      }
-      const size_t stride = static_cast<size_t>(placed) * 2;
-      if (!out.spilled) {
-        if (g_poolUsed + stride <= kPoolCap) {
-          uint8_t* dst = g_pool + g_poolUsed;
-          for (int i = 0; i < placed; ++i) {
-            dst[2 * i] = coordR_[cur_[i]];
-            dst[2 * i + 1] = coordC_[cur_[i]];
-          }
-          g_poolUsed += stride;
-          ++out.count;
-          return;
-        }
-        spillComponentPool();
-      }
-      out.spill.emplace_back();
-      Board& b = out.spill.back();
-      b.reserve(static_cast<size_t>(placed));
-      for (int i = 0; i < placed; ++i) b.emplace_back(coordR_[cur_[i]], coordC_[cur_[i]]);
     }
+    const size_t stride = static_cast<size_t>(placed) * 2;
+    if (__builtin_expect(!out.spilled, 1)) {
+      if (__builtin_expect(g_poolUsed + stride <= kPoolCap, 1)) {
+        uint8_t* dst = g_pool + g_poolUsed;
+        for (int i = 0; i < placed; ++i) {
+          dst[2 * i] = coordR_[cur_[i]];
+          dst[2 * i + 1] = coordC_[cur_[i]];
+        }
+        g_poolUsed += stride;
+        ++out.count;
+        return;
+      }
+      spillComponentPool();
+    }
+    Cell buf[kMaxCells];
+    for (int i = 0; i < placed; ++i) buf[i] = {coordR_[cur_[i]], coordC_[cur_[i]]};
+    out.spill.emplace_back(buf, buf + placed);
   }
 
-  template <bool Debug, bool Enum>
-  void dfs(int placed, Bits P, const SegBits activeSeg[4]) {
-    if constexpr (!Enum) {
-      if (stop_) return;
+  int evalSegCover(int dir, const Bits& P, SegBits alive, int need,
+                   SegBits& outAlive, Bits& bestU, int& bestUSize) const {
+    Bits activeInter[kMaxSegs];
+    uint8_t activeSize[kMaxSegs];
+    SegBits kept = SegBits::zero();
+    int cnt = 0;
+
+    while (alive.any()) {
+      const int s = alive.lsb();
+      alive.clear(s);
+      const Bits inter = segMasks_[dir][s] & P;
+      if (inter.any()) {
+        kept.set(s);
+        const int sz = inter.popcount();
+        if (dir == 0 && sz == 1) {
+          const int v = inter.lsb();
+          if (!conflict_[v].intersects(P)) return v;
+        }
+        activeInter[cnt] = inter;
+        activeSize[cnt] = static_cast<uint8_t>(sz);
+        ++cnt;
+      }
+    }
+    if (cnt < need) return -1;
+    outAlive = kept;
+
+    const int take = cnt - need + 1;
+    if (take == 1) {
+      int bi = 0;
+      for (int i = 1; i < cnt; ++i) {
+        if (activeSize[i] < activeSize[bi]) bi = i;
+      }
+      if (activeSize[bi] < bestUSize) {
+        bestU = activeInter[bi];
+        bestUSize = activeSize[bi];
+      }
+      return -2;
     }
 
+    uint8_t ord[kMaxSegs];
+    for (int i = 0; i < cnt; ++i) ord[i] = static_cast<uint8_t>(i);
+    Bits u = Bits::zero();
+    int uSize = 0;
+    for (int t = 0; t < take; ++t) {
+      int minPos = t;
+      for (int j = t + 1; j < cnt; ++j) {
+        if (activeSize[ord[j]] < activeSize[ord[minPos]]) minPos = j;
+      }
+      std::swap(ord[t], ord[minPos]);
+      uSize += activeSize[ord[t]];
+      if (uSize >= bestUSize) return -2;
+      u |= activeInter[ord[t]];
+    }
+    bestU = u;
+    bestUSize = uSize;
+    return -2;
+  }
+
+  // Batas atas clique cover BBMCX dengan recoloring 1-simpul (Tomita/Segundo).
+  bool runBbmcx(const Bits& P, int need, Bits& bestU, int& bestUSize) const {
+    const int kMin = need - 1;
+    Bits U = P;
+    Bits C[kMaxV];
+    int numColors = 0;
+    while (numColors < kMin && U.any()) {
+      Bits Q = U;
+      Bits cls = Bits::zero();
+      while (Q.any()) {
+        const int v = Q.lsb();
+        cls.set(v);
+        U.clear(v);
+        Q &= conflict_[v];
+      }
+      C[numColors++] = cls;
+    }
+    if (U.empty()) return false;
+
+    Bits unabsorbed = Bits::zero();
+    int unabsCnt = 0;
+    Bits remU = U;
+    while (remU.any()) {
+      const int v = remU.lsb();
+      remU.clear(v);
+      bool absorbed = false;
+      for (int k1 = 0; k1 < numColors; ++k1) {
+        const Bits bad = C[k1] & nonAdj_[v];
+        if (bad.empty()) {
+          C[k1].set(v);
+          absorbed = true;
+          break;
+        }
+        if (bad.hasSingleBit()) {
+          const int w = bad.lsb();
+          for (int k2 = 0; k2 < numColors; ++k2) {
+            if (k2 == k1) continue;
+            if (!C[k2].intersects(nonAdj_[w])) {
+              C[k1].clear(w);
+              C[k1].set(v);
+              C[k2].set(w);
+              absorbed = true;
+              break;
+            }
+          }
+          if (absorbed) break;
+        }
+      }
+      if (!absorbed) {
+        unabsorbed.set(v);
+        if (++unabsCnt >= bestUSize) return true;
+      }
+    }
+    if (unabsCnt == 0) return false;
+    bestU = unabsorbed;
+    bestUSize = unabsCnt;
+    return true;
+  }
+
+  template <bool Debug>
+  void expand(int placed, Bits P, SegBits activeRow, SegBits activeCol) {
     if (P.empty()) {
-      onLeaf<Debug, Enum>(placed);
+      if (placed >= best_) recordBoard<Debug>(placed);
       return;
     }
+    if (placed >= best_) resetBest(placed + 1);
 
-    const int remVerts = P.popcount();
-    const int need = target_ - placed;
-    if (remVerts < need) return;
+    int need = best_ - placed;
+    const int pCnt = P.popcount();
+    if (pCnt < need) return;
 
-    if (remVerts == 1) {
-      cur_[placed] = static_cast<uint8_t>(P.lsb());
-      onLeaf<Debug, Enum>(placed + 1);
-      return;
+    if (need == 1) {
+      Bits scan = P;
+      while (scan.any()) {
+        const int v = scan.lsb();
+        scan.clear(v);
+        if (scan.intersects(nonAdj_[v])) {
+          resetBest(placed + 2);
+          need = 2;
+          break;
+        }
+      }
+      if (need == 1) {
+        Bits emit = P;
+        while (emit.any()) {
+          const int v = emit.lsb();
+          emit.clear(v);
+          cur_[placed] = static_cast<uint8_t>(v);
+          recordBoard<Debug>(placed + 1);
+        }
+        return;
+      }
+      if (pCnt < 2) return;
     }
-    if (remVerts == 2) {
+
+    if (pCnt == 2) {
       const int u = P.lsb();
       Bits tmp = P;
       tmp.clear(u);
       const int v = tmp.lsb();
-      if (!adj_[u].test(v)) {
+      if (nonAdj_[u].test(v)) {
         cur_[placed] = static_cast<uint8_t>(u);
         cur_[placed + 1] = static_cast<uint8_t>(v);
-        onLeaf<Debug, Enum>(placed + 2);
-      } else if (placed + 1 >= target_) {
-        cur_[placed] = static_cast<uint8_t>(u);
-        onLeaf<Debug, Enum>(placed + 1);
-        if constexpr (Enum) {
-          cur_[placed] = static_cast<uint8_t>(v);
-          onLeaf<Debug, Enum>(placed + 1);
-        }
+        recordBoard<Debug>(placed + 2);
       }
       return;
     }
 
-    SegBits nextActive[4];
-    int bestDir = 0;
-    int structK = kMaxV + 1;
+    Bits bestU = P;
+    int bestUSize = pCnt;
+    SegBits nextRow = activeRow;
+    SegBits nextCol = activeCol;
 
-    for (int d = 0; d < 4; ++d) {
-      SegBits alive = activeSeg[d];
-      SegBits kept = SegBits::zero();
-      int cnt = 0;
-      while (!alive.empty()) {
-        const int s = alive.lsb();
-        alive.clear(s);
-        if ((segMasks_[d][s] & P).any()) {
-          kept.set(s);
-          ++cnt;
-        }
-      }
-      if (cnt < need) return;
-      nextActive[d] = kept;
-      if (cnt < structK) {
-        structK = cnt;
-        bestDir = d;
-      }
-    }
-
-    int greedyK = 0;
-    {
-      Bits rem = P;
-      while (!rem.empty()) {
-        Bits avail = rem;
-        Bits clique = Bits::zero();
-        int sz = 0;
-        while (!avail.empty()) {
-          const int v = avail.lsb();
-          avail.clear(v);
-          rem.clear(v);
-          clique.set(v);
-          ++sz;
-          avail &= adj_[v];
-        }
-        chosenCliques_[greedyK] = clique;
-        chosenSizes_[greedyK] = static_cast<uint8_t>(sz);
-        ++greedyK;
-      }
-    }
-    if (greedyK < need) return;
-
-    int K = greedyK;
-    if (structK < greedyK) {
-      K = 0;
-      SegBits alive = nextActive[bestDir];
-      while (!alive.empty()) {
-        const int s = alive.lsb();
-        alive.clear(s);
-        const Bits inter = segMasks_[bestDir][s] & P;
-        chosenCliques_[K] = inter;
-        chosenSizes_[K] = static_cast<uint8_t>(inter.popcount());
-        ++K;
-      }
-    }
-
-    int writeIdx = 0;
-    for (int i = 0; i < K; ++i) {
-      if (chosenSizes_[i] == 1) {
-        const int v = chosenCliques_[i].lsb();
-        if ((adj_[v] & P) == chosenCliques_[i]) {
-          cur_[placed++] = static_cast<uint8_t>(v);
-          P.clear(v);
-          continue;
-        }
-      }
-      chosenCliques_[writeIdx] = chosenCliques_[i];
-      chosenSizes_[writeIdx] = chosenSizes_[i];
-      ++writeIdx;
-    }
-    K = writeIdx;
-
-    if (K == 0) {
-      onLeaf<Debug, Enum>(placed);
+    const int r0 = evalSegCover(0, P, activeRow, need, nextRow, bestU, bestUSize);
+    if (r0 == -1) return;
+    if (r0 >= 0) {
+      cur_[placed] = static_cast<uint8_t>(r0);
+      P.clear(r0);
+      expand<Debug>(placed + 1, P, activeRow, activeCol);
       return;
     }
-
-    const int need2 = target_ - placed;
-    if (K < need2) return;
-
-    if (K == need2) {
-      int bi = 0;
-      for (int i = 1; i < K; ++i) {
-        if (chosenSizes_[i] < chosenSizes_[bi]) bi = i;
-      }
-      Bits cl = chosenCliques_[bi];
-      while (!cl.empty()) {
-        const int v = cl.lsb();
-        cl.clear(v);
-        cur_[placed] = static_cast<uint8_t>(v);
-        dfs<Debug, Enum>(placed + 1, P & nonAdj_[v], nextActive);
-        if constexpr (!Enum) {
-          if (stop_ || placed + K < target_) return;
-        }
-      }
-      return;
-    }
-
-    constexpr int kMaxBucket = 16;
-    int bucketHead[kMaxBucket + 1];
-    int nextInBucket[kMaxV];
-    for (int b = 0; b <= kMaxBucket; ++b) bucketHead[b] = -1;
-    int maxSz = 1;
-    for (int i = 0; i < K; ++i) {
-      int sz = chosenSizes_[i];
-      if (sz > kMaxBucket) sz = kMaxBucket;
-      if (sz > maxSz) maxSz = sz;
-      nextInBucket[i] = bucketHead[sz];
-      bucketHead[sz] = i;
-    }
-
-    uint8_t order[kMaxV];
-    uint8_t bound[kMaxV];
-    int mOrder = 0;
-    int cliqueColor = 0;
-    for (int sz = maxSz; sz >= 1; --sz) {
-      for (int idx = bucketHead[sz]; idx != -1; idx = nextInBucket[idx]) {
-        ++cliqueColor;
-        Bits cl = chosenCliques_[idx];
-        while (!cl.empty()) {
-          const int v = cl.lsb();
-          cl.clear(v);
-          order[mOrder] = static_cast<uint8_t>(v);
-          bound[mOrder] = static_cast<uint8_t>(cliqueColor);
-          ++mOrder;
-        }
-      }
-    }
-
-    Bits prefix = P;
-    for (int i = mOrder - 1; i >= 0; --i) {
-      if (placed + static_cast<int>(bound[i]) < target_) break;
-      const int v = static_cast<int>(order[i]);
-      prefix.clear(v);
+    if (bestUSize == 1) {
+      const int v = bestU.lsb();
       cur_[placed] = static_cast<uint8_t>(v);
-      dfs<Debug, Enum>(placed + 1, prefix & nonAdj_[v], nextActive);
-      if constexpr (!Enum) {
-        if (stop_) return;
-      }
+      expand<Debug>(placed + 1, P & nonAdj_[v], nextRow, activeCol);
+      return;
+    }
+
+    const int r1 = evalSegCover(1, P, activeCol, need, nextCol, bestU, bestUSize);
+    if (r1 == -1) return;
+    if (bestUSize == 1) {
+      const int v = bestU.lsb();
+      cur_[placed] = static_cast<uint8_t>(v);
+      expand<Debug>(placed + 1, P & nonAdj_[v], nextRow, nextCol);
+      return;
+    }
+
+    if (!runBbmcx(P, need, bestU, bestUSize)) return;
+
+    Bits remP = P;
+    int remPCnt = pCnt;
+    while (bestU.any()) {
+      if (placed + remPCnt < best_) break;
+      const int v = bestU.lsb();
+      bestU.clear(v);
+      remP.clear(v);
+      --remPCnt;
+      const Bits nextP = remP & nonAdj_[v];
+      if (placed + 1 + nextP.popcount() < best_) continue;
+      cur_[placed] = static_cast<uint8_t>(v);
+      expand<Debug>(placed + 1, nextP, nextRow, nextCol);
     }
   }
 };
 
-class NormalWalledFastPath {
+inline void applyD4(int k, const uint8_t* src, uint8_t* dst, int n) {
+  const int m = n - 1;
+  switch (k) {
+    case 0: for (int r = 0; r < n; ++r) dst[r] = src[r]; break;
+    case 1: for (int r = 0; r < n; ++r) dst[r] = static_cast<uint8_t>(m - src[r]); break;
+    case 2: for (int r = 0; r < n; ++r) dst[m - r] = src[r]; break;
+    case 3: for (int r = 0; r < n; ++r) dst[m - r] = static_cast<uint8_t>(m - src[r]); break;
+    case 4: for (int r = 0; r < n; ++r) dst[src[r]] = static_cast<uint8_t>(r); break;
+    case 5: for (int r = 0; r < n; ++r) dst[src[r]] = static_cast<uint8_t>(m - r); break;
+    case 6: for (int r = 0; r < n; ++r) dst[m - src[r]] = static_cast<uint8_t>(r); break;
+    default: for (int r = 0; r < n; ++r) dst[m - src[r]] = static_cast<uint8_t>(m - r); break;
+  }
+}
+
+inline int cmpBoard(const uint8_t* a, const uint8_t* b, int n) {
+  for (int r = 0; r < n; ++r) {
+    if (a[r] != b[r]) return a[r] < b[r] ? -1 : 1;
+  }
+  return 0;
+}
+
+class NormalWalledD4 {
  public:
-  explicit NormalWalledFastPath(int n) : n_(n), allMask_((1u << n) - 1u) {}
+  explicit NormalWalledD4(int n) : n_(n), m_(n - 1), full_((1u << n) - 1u) {}
 
   std::vector<Board> solve() {
-    halfCount_ = 0;
-    const int half = n_ >> 1;
-    for (int c0 = 0; c0 < half; ++c0) {
-      const uint32_t bit0 = 1u << c0;
-      cur_[0] = static_cast<uint8_t>(c0);
-      dfs(1, bit0, bit0 >> 1, bit0 << 1);
+    std::vector<Fundamental> spill;
+    endRow_ = n_ - 2;
+    sideBits_ = 1u | (1u << m_);
+    fundCount_ = 0;
+    totalSols_ = 0;
+
+    rowBit_[0] = 1u;
+    lastMask_ = full_;
+    for (int c1 = 2; c1 < n_; ++c1) {
+      keyCol_ = c1;
+      rowBit_[1] = 1u << c1;
+      for (int r = 2; r < n_; ++r) rowMask_[r] = (r < c1) ? (full_ & ~2u) : full_;
+      const uint32_t b0 = 1u;
+      const uint32_t b1 = 1u << c1;
+      dfsCorner(2, b0 | b1, ((b0 << 1) | b1) << 1, ((b0 >> 1) | b1) >> 1, spill);
     }
-    if (n_ & 1) {
-      const uint32_t bit0 = 1u << half;
-      cur_[0] = static_cast<uint8_t>(half);
-      const uint32_t cols1 = bit0;
-      const uint32_t dLeft1 = bit0 >> 1;
-      const uint32_t dRight1 = bit0 << 1;
-      uint32_t avail1 = ((1u << half) - 1u) & ~(cols1 | dLeft1 | dRight1);
-      while (avail1) {
-        const uint32_t bit1 = avail1 & -avail1;
-        avail1 ^= bit1;
-        cur_[1] = static_cast<uint8_t>(__builtin_ctz(bit1));
-        dfs(2, cols1 | bit1, (dLeft1 | bit1) >> 1, (dRight1 | bit1) << 1);
+
+    const uint32_t noSides = full_ & ~sideBits_;
+    const int maxC0 = (n_ - 2) >> 1;
+    for (int c0 = 1; c0 <= maxC0; ++c0) {
+      const uint32_t b0 = 1u << c0;
+      keyCol_ = c0;
+      sideDeadline_ = n_ - c0;
+      rowBit_[0] = b0;
+      for (int r = 1; r < n_ - 1; ++r) {
+        rowMask_[r] = (r < c0 || r >= n_ - c0) ? noSides : full_;
       }
+      lastMask_ = ((1u << (n_ - 2 * c0)) - 1u) << c0;
+      rowMask_[n_ - 1] = lastMask_;
+      dfsInterior(1, b0, b0 << 1, b0 >> 1, spill);
     }
 
     std::vector<Board> out;
-    out.reserve(halfCount_ * 2);
+    out.reserve(totalSols_);
     const bool debug = snapshotsEnabled();
-    for (size_t i = 0; i < halfCount_; ++i) {
-      const uint8_t* src = g_halfBuf + i * static_cast<size_t>(n_);
-      out.emplace_back();
-      Board& a = out.back();
-      a.reserve(static_cast<size_t>(n_));
-      for (int r = 0; r < n_; ++r) a.emplace_back(r, static_cast<int>(src[r]));
+    const int n = n_;
+    const int m = m_;
+    Cell buf[kMaxN];
+    uint8_t tmp[kMaxN];
 
-      out.emplace_back();
-      Board& b = out.back();
-      b.reserve(static_cast<size_t>(n_));
-      for (int r = 0; r < n_; ++r) b.emplace_back(r, n_ - 1 - static_cast<int>(src[r]));
-
-      if (debug) {
-        snapshot(a, "board " + std::to_string(out.size() - 1));
-        snapshot(b, "board " + std::to_string(out.size()) + " (mirror)");
+    auto emit = [&](const Fundamental& f) {
+      const uint8_t* src = f.cols;
+      if (f.mask == 0xFFu) {
+        for (int r = 0; r < n; ++r) buf[r] = {r, src[r]};
+        out.emplace_back(buf, buf + n);
+        if (__builtin_expect(debug, 0)) snapshot(out.back(), "board " + std::to_string(out.size()));
+        for (int r = 0; r < n; ++r) buf[r] = {r, m - src[r]};
+        out.emplace_back(buf, buf + n);
+        if (__builtin_expect(debug, 0)) snapshot(out.back(), "board " + std::to_string(out.size()));
+        for (int r = 0; r < n; ++r) buf[m - r] = {m - r, src[r]};
+        out.emplace_back(buf, buf + n);
+        if (__builtin_expect(debug, 0)) snapshot(out.back(), "board " + std::to_string(out.size()));
+        for (int r = 0; r < n; ++r) buf[m - r] = {m - r, m - src[r]};
+        out.emplace_back(buf, buf + n);
+        if (__builtin_expect(debug, 0)) snapshot(out.back(), "board " + std::to_string(out.size()));
+        for (int r = 0; r < n; ++r) buf[src[r]] = {src[r], r};
+        out.emplace_back(buf, buf + n);
+        if (__builtin_expect(debug, 0)) snapshot(out.back(), "board " + std::to_string(out.size()));
+        for (int r = 0; r < n; ++r) buf[src[r]] = {src[r], m - r};
+        out.emplace_back(buf, buf + n);
+        if (__builtin_expect(debug, 0)) snapshot(out.back(), "board " + std::to_string(out.size()));
+        for (int r = 0; r < n; ++r) buf[m - src[r]] = {m - src[r], r};
+        out.emplace_back(buf, buf + n);
+        if (__builtin_expect(debug, 0)) snapshot(out.back(), "board " + std::to_string(out.size()));
+        for (int r = 0; r < n; ++r) buf[m - src[r]] = {m - src[r], m - r};
+        out.emplace_back(buf, buf + n);
+        if (__builtin_expect(debug, 0)) snapshot(out.back(), "board " + std::to_string(out.size()));
+      } else {
+        for (int k = 0; k < 8; ++k) {
+          if (!((f.mask >> k) & 1u)) continue;
+          applyD4(k, src, tmp, n);
+          for (int r = 0; r < n; ++r) buf[r] = {r, tmp[r]};
+          out.emplace_back(buf, buf + n);
+          if (__builtin_expect(debug, 0)) snapshot(out.back(), "board " + std::to_string(out.size()));
+        }
       }
-    }
+    };
+    for (int i = 0; i < fundCount_; ++i) emit(g_fundBuf[i]);
+    for (const auto& f : spill) emit(f);
     return out;
   }
 
  private:
   int n_;
-  uint32_t allMask_;
-  uint8_t cur_[32]{};
-  size_t halfCount_ = 0;
+  int m_;
+  uint32_t full_;
+  uint32_t rowMask_[kMaxN];
+  uint32_t rowBit_[kMaxN];
+  uint32_t sideBits_ = 0;
+  uint32_t lastMask_ = 0;
+  int endRow_ = 0;
+  int keyCol_ = 0;
+  int sideDeadline_ = 0;
+  int fundCount_ = 0;
+  size_t totalSols_ = 0;
 
-  inline void storeHalf() {
-    uint8_t* dst = g_halfBuf + halfCount_ * static_cast<size_t>(n_);
-    for (int r = 0; r < n_; ++r) dst[r] = cur_[r];
-    ++halfCount_;
+  inline void storeDecoded(uint8_t mask, int orbitSize, std::vector<Fundamental>& spill) {
+    Fundamental* dst = (__builtin_expect(fundCount_ < kFundCap, 1))
+                           ? &g_fundBuf[fundCount_++]
+                           : (spill.emplace_back(), &spill.back());
+    for (int r = 0; r < n_; ++r) dst->cols[r] = static_cast<uint8_t>(__builtin_ctz(rowBit_[r]));
+    dst->mask = mask;
+    totalSols_ += static_cast<size_t>(orbitSize);
   }
 
-  void dfs(int row, uint32_t cols, uint32_t dLeft, uint32_t dRight) {
-    uint32_t avail = allMask_ & ~(cols | dLeft | dRight);
-    if (!avail) return;
-    if (row == n_ - 1) {
-      cur_[row] = static_cast<uint8_t>(__builtin_ctz(avail));
-      storeHalf();
+  inline void storeCols(const uint8_t* cols, uint8_t mask, int orbitSize,
+                        std::vector<Fundamental>& spill) {
+    Fundamental* dst = (__builtin_expect(fundCount_ < kFundCap, 1))
+                           ? &g_fundBuf[fundCount_++]
+                           : (spill.emplace_back(), &spill.back());
+    for (int r = 0; r < n_; ++r) dst->cols[r] = cols[r];
+    dst->mask = mask;
+    totalSols_ += static_cast<size_t>(orbitSize);
+  }
+
+  __attribute__((noinline)) void onCornerLeaf(std::vector<Fundamental>& spill) {
+    const int c1 = keyCol_;
+    if (rowBit_[c1] != 2u) {
+      storeDecoded(0xFFu, 8, spill);
       return;
     }
-    const int nextRow = row + 1;
-    if (nextRow == n_ - 1) {
+    uint8_t cols[kMaxN], inv[kMaxN];
+    for (int r = 0; r < n_; ++r) {
+      const uint8_t c = static_cast<uint8_t>(__builtin_ctz(rowBit_[r]));
+      cols[r] = c;
+      inv[c] = static_cast<uint8_t>(r);
+    }
+    const int cmp = cmpBoard(cols, inv, n_);
+    if (cmp > 0) return;
+    storeCols(cols, cmp == 0 ? 0x69u : 0xFFu, cmp == 0 ? 4 : 8, spill);
+  }
+
+  __attribute__((noinline)) void onInteriorLeaf(std::vector<Fundamental>& spill) {
+    const int c0 = keyCol_;
+    const uint32_t tieBot = (1u << c0) | (1u << (m_ - c0));
+    if (((rowBit_[m_] & tieBot) | ((rowBit_[c0] | rowBit_[m_ - c0]) & sideBits_)) == 0u) {
+      storeDecoded(0xFFu, 8, spill);
+      return;
+    }
+    uint8_t imgs[8][kMaxN];
+    for (int r = 0; r < n_; ++r) imgs[0][r] = static_cast<uint8_t>(__builtin_ctz(rowBit_[r]));
+    for (int k = 1; k < 8; ++k) {
+      applyD4(k, imgs[0], imgs[k], n_);
+      if (cmpBoard(imgs[k], imgs[0], n_) < 0) return;
+    }
+    uint8_t mask = 1u;
+    int orbitSize = 1;
+    for (int k = 1; k < 8; ++k) {
+      bool dup = false;
+      for (int j = 0; j < k; ++j) {
+        if (((mask >> j) & 1u) && cmpBoard(imgs[k], imgs[j], n_) == 0) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        mask |= static_cast<uint8_t>(1u << k);
+        ++orbitSize;
+      }
+    }
+    storeCols(imgs[0], mask, orbitSize, spill);
+  }
+
+  void dfsCorner(int row, uint32_t col, uint32_t d1, uint32_t d2,
+                 std::vector<Fundamental>& spill) {
+    uint32_t avail = rowMask_[row] & ~(col | d1 | d2);
+    if (row == endRow_) {
+      if (!avail) return;
+      const uint32_t lastBase = lastMask_ & ~(col | (d1 << 1) | (d2 >> 1));
+      if (!lastBase) return;
+      if ((lastBase & (lastBase - 1u)) == 0u) {
+        const uint32_t b = avail & ~(lastBase | (lastBase << 1) | (lastBase >> 1));
+        if (b) {
+          rowBit_[row] = b;
+          rowBit_[row + 1] = lastBase;
+          onCornerLeaf(spill);
+        }
+        return;
+      }
       while (avail) {
-        const uint32_t bit = avail & -avail;
-        avail ^= bit;
-        const uint32_t lastAvail =
-            allMask_ & ~((cols | bit) | ((dLeft | bit) >> 1) | ((dRight | bit) << 1));
-        if (lastAvail) {
-          cur_[row] = static_cast<uint8_t>(__builtin_ctz(bit));
-          cur_[nextRow] = static_cast<uint8_t>(__builtin_ctz(lastAvail));
-          storeHalf();
+        const uint32_t b = avail & -avail;
+        avail ^= b;
+        const uint32_t last = lastBase & ~(b | (b << 1) | (b >> 1));
+        if (last) {
+          rowBit_[row] = b;
+          rowBit_[row + 1] = last;
+          onCornerLeaf(spill);
         }
       }
       return;
     }
     while (avail) {
-      const uint32_t bit = avail & -avail;
-      avail ^= bit;
-      cur_[row] = static_cast<uint8_t>(__builtin_ctz(bit));
-      dfs(nextRow, cols | bit, (dLeft | bit) >> 1, (dRight | bit) << 1);
+      const uint32_t b = avail & -avail;
+      avail ^= b;
+      rowBit_[row] = b;
+      dfsCorner(row + 1, col | b, (d1 | b) << 1, (d2 | b) >> 1, spill);
+    }
+  }
+
+  void dfsInterior(int row, uint32_t col, uint32_t d1, uint32_t d2,
+                   std::vector<Fundamental>& spill) {
+    uint32_t avail = rowMask_[row] & ~(col | d1 | d2);
+    if (!avail) return;
+    if (row >= sideDeadline_ - 2) {
+      if (row == sideDeadline_ - 2) {
+        if ((col & sideBits_) == 0u) {
+          avail &= sideBits_;
+          if (!avail) return;
+        }
+      } else if (row == sideDeadline_ - 1) {
+        const uint32_t miss = sideBits_ & ~col;
+        if (miss) {
+          if (miss == sideBits_) return;
+          avail &= miss;
+          if (!avail) return;
+        }
+      }
+    }
+    if (row == endRow_) {
+      const uint32_t lastBase = lastMask_ & ~(col | (d1 << 1) | (d2 >> 1));
+      if (!lastBase) return;
+      if ((lastBase & (lastBase - 1u)) == 0u) {
+        const uint32_t b = avail & ~(lastBase | (lastBase << 1) | (lastBase >> 1));
+        if (b) {
+          rowBit_[row] = b;
+          rowBit_[row + 1] = lastBase;
+          onInteriorLeaf(spill);
+        }
+        return;
+      }
+      while (avail) {
+        const uint32_t b = avail & -avail;
+        avail ^= b;
+        const uint32_t last = lastBase & ~(b | (b << 1) | (b >> 1));
+        if (last) {
+          rowBit_[row] = b;
+          rowBit_[row + 1] = last;
+          onInteriorLeaf(spill);
+        }
+      }
+      return;
+    }
+    while (avail) {
+      const uint32_t b = avail & -avail;
+      avail ^= b;
+      rowBit_[row] = b;
+      dfsInterior(row + 1, col | b, (d1 | b) << 1, (d2 | b) >> 1, spill);
     }
   }
 };
 
 std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) {
-  if (n <= 0 || static_cast<int>(grid.size()) != n) return {};
+  if (n <= 0 || n > kMaxN || static_cast<int>(grid.size()) != n) return {};
   for (int r = 0; r < n; ++r) {
     if (static_cast<int>(grid[r].size()) != n) return {};
   }
@@ -796,7 +1023,7 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
   }
 
   if (wallCount == 0 && n >= 4) {
-    return NormalWalledFastPath(n).solve();
+    return NormalWalledD4(n).solve();
   }
 
   g_poolUsed = 0;
@@ -829,12 +1056,8 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
     int len = 0;
     for (int c = 0; c < n; ++c) {
       const int id = cellId[r * n + c];
-      if (id >= 0) {
-        runBuf[len++] = id;
-      } else if (len > 0) {
-        flushRun(0, len);
-        len = 0;
-      }
+      if (id >= 0) runBuf[len++] = id;
+      else if (len > 0) { flushRun(0, len); len = 0; }
     }
     flushRun(0, len);
   }
@@ -843,12 +1066,8 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
     int len = 0;
     for (int r = 0; r < n; ++r) {
       const int id = cellId[r * n + c];
-      if (id >= 0) {
-        runBuf[len++] = id;
-      } else if (len > 0) {
-        flushRun(1, len);
-        len = 0;
-      }
+      if (id >= 0) runBuf[len++] = id;
+      else if (len > 0) { flushRun(1, len); len = 0; }
     }
     flushRun(1, len);
   }
@@ -859,12 +1078,8 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
     int len = 0;
     while (r < n && c < n) {
       const int id = cellId[r * n + c];
-      if (id >= 0) {
-        runBuf[len++] = id;
-      } else if (len > 0) {
-        flushRun(2, len);
-        len = 0;
-      }
+      if (id >= 0) runBuf[len++] = id;
+      else if (len > 0) { flushRun(2, len); len = 0; }
       ++r;
       ++c;
     }
@@ -877,12 +1092,8 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
     int len = 0;
     while (r < n && c >= 0) {
       const int id = cellId[r * n + c];
-      if (id >= 0) {
-        runBuf[len++] = id;
-      } else if (len > 0) {
-        flushRun(3, len);
-        len = 0;
-      }
+      if (id >= 0) runBuf[len++] = id;
+      else if (len > 0) { flushRun(3, len); len = 0; }
       ++r;
       --c;
     }
@@ -901,13 +1112,13 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
   int complexCompCount = 0;
 
   Bits192 unvisited = allGlobalBits;
-  while (!unvisited.empty()) {
+  while (unvisited.any()) {
     const int start = unvisited.lsb();
     unvisited.clear(start);
     Bits192 comp = Bits192::zero();
     comp.set(start);
     Bits192 frontier = globalAdj[start] & unvisited;
-    while (!frontier.empty()) {
+    while (frontier.any()) {
       const int u = frontier.lsb();
       frontier.clear(u);
       unvisited.clear(u);
@@ -925,7 +1136,7 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
 
     bool isClique = true;
     Bits192 it = comp;
-    while (!it.empty()) {
+    while (it.any()) {
       const int u = it.lsb();
       it.clear(u);
       if (!(globalAdj[u] == comp)) {
@@ -955,7 +1166,7 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
     o.count = 0;
     o.spilled = false;
     Bits192 it = cliqueComps[i];
-    while (!it.empty()) {
+    while (it.any()) {
       const int u = it.lsb();
       it.clear(u);
       g_pool[g_poolUsed++] = verts[u].r;
@@ -990,30 +1201,45 @@ std::vector<Board> solveWalledImpl(int n, const std::vector<std::string>& grid) 
 
   std::vector<Board> result;
   result.reserve(totalBoards);
+  Cell buf[kMaxCells];
+
+  if (numComps == 1 && forcedCount == 0 && !outs[0].spilled) {
+    const size_t q = static_cast<size_t>(outs[0].q);
+    const uint8_t* ptr = g_pool + outs[0].off;
+    for (size_t t = 0; t < outs[0].count; ++t, ptr += 2 * q) {
+      for (size_t k = 0; k < q; ++k) {
+        buf[k] = {static_cast<int>(ptr[2 * k]), static_cast<int>(ptr[2 * k + 1])};
+      }
+      result.emplace_back(buf, buf + q);
+    }
+    return result;
+  }
+
+  for (int k = 0; k < forcedCount; ++k) {
+    buf[k] = {static_cast<int>(forcedR[k]), static_cast<int>(forcedC[k])};
+  }
 
   size_t idx[kMaxCells]{};
   for (size_t t = 0; t < totalBoards; ++t) {
-    result.emplace_back();
-    Board& b = result.back();
-    b.reserve(totalQueens);
-    for (int k = 0; k < forcedCount; ++k) {
-      b.emplace_back(static_cast<int>(forcedR[k]), static_cast<int>(forcedC[k]));
-    }
+    size_t pos = static_cast<size_t>(forcedCount);
     for (int i = 0; i < numComps; ++i) {
       if (outs[i].spilled) {
         const Board& sb = outs[i].spill[idx[i]];
-        b.insert(b.end(), sb.begin(), sb.end());
+        for (const auto& cell : sb) buf[pos++] = cell;
       } else {
         const size_t q = static_cast<size_t>(outs[i].q);
         const uint8_t* ptr = g_pool + outs[i].off + idx[i] * 2 * q;
         for (size_t k = 0; k < q; ++k) {
-          b.emplace_back(static_cast<int>(ptr[2 * k]), static_cast<int>(ptr[2 * k + 1]));
+          buf[pos++] = {static_cast<int>(ptr[2 * k]), static_cast<int>(ptr[2 * k + 1])};
         }
       }
     }
-    if (debug && !snapInside && (result.size() <= 50 || result.size() % kSnapshotEvery == 0)) {
-      snapshot(b, "optimal board " + std::to_string(result.size()) + " (" +
-                      std::to_string(b.size()) + " queens)");
+    result.emplace_back(buf, buf + totalQueens);
+    if (__builtin_expect(debug && !snapInside &&
+                             (result.size() <= 50 || result.size() % kSnapshotEvery == 0),
+                         0)) {
+      snapshot(result.back(), "optimal board " + std::to_string(result.size()) + " (" +
+                                  std::to_string(totalQueens) + " queens)");
     }
     for (int i = numComps - 1; i >= 0; --i) {
       const size_t cnt = outs[i].spilled ? outs[i].spill.size() : outs[i].count;
