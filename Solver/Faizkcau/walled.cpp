@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <bitset>
 #include <string>
 #include <utility>
@@ -40,7 +41,8 @@ class WalledBranchAndBound {
       }
     }
 
-    // dekomposisi grid 
+    // Dekomposisi grid menjadi segmen baris 
+    // urutkan dari yang paling sempit
     for (int r = 0; r < n_; ++r) 
     {
       bool inSeg = false;
@@ -62,10 +64,16 @@ class WalledBranchAndBound {
         }
       }
     }
+
+    // Segmen paling sempit diproses lebih awal 
+    std::sort(rowSegCells_.begin(), rowSegCells_.end(), [](const std::vector<int>& a, const std::vector<int>& b) 
+    {
+      return a.size() < b.size();
+    });
   }
 
   std::vector<Board> run() {
-    bestSize_ = 0;
+    bestSize_ = getGreedyInitialSize();
     bestBoards_.clear();
     std::bitset<144> attacked;
     std::vector<int> placed;
@@ -85,6 +93,40 @@ class WalledBranchAndBound {
 
   std::vector<Board> bestBoards_;
   int bestSize_ = 0;
+
+  // Menghitung batas bawah awal dengan greedy
+  int getGreedyInitialSize() 
+  {
+    std::bitset<144> attacked;
+    int count = 0;
+
+    while (true) 
+    {
+      int bestCell = -1;
+      int minDegree = 1e9;
+
+      for (int cell = 0; cell < totalCells_; ++cell) 
+      {
+        int r = cell / n_, c = cell % n_;
+        if (grid_[r][c] == 'W' || attacked.test(cell)) continue;
+
+        int degree = (conflicts_[cell] & ~attacked).count();
+        if (degree < minDegree) 
+        {
+          minDegree = degree;
+          bestCell = cell;
+        }
+      }
+
+      if (bestCell == -1) break;
+
+      attacked |= conflicts_[bestCell];
+      attacked.set(bestCell);
+      ++count;
+    }
+
+    return count;
+  }
 
   void search(int seg, int currentQueens, std::bitset<144>& attacked, std::vector<int>& placedCells) {
     // Bounding : estimasi batas atas ratu di sisa segmen baris
