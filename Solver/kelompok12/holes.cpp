@@ -104,9 +104,7 @@ class HolesSolver {
     spilledSols_.reserve(solCount_ + 64);
     for (size_t i = 0; i < solCount_; ++i) {
       const uint8_t* src = g_solBuf + i * n;
-      spilledSols_.emplace_back(n);
-      int* dst = spilledSols_.back().data();
-      for (int r = 0; r < n_; ++r) dst[r] = static_cast<int>(src[r]);
+      spilledSols_.emplace_back(src, src + n);
     }
     spilled_ = true;
     solCount_ = 0;
@@ -144,9 +142,7 @@ class HolesSolver {
     const size_t n = static_cast<size_t>(n_);
     for (size_t i = 0; i < solCount_; ++i) {
       const uint8_t* src = g_solBuf + i * n;
-      out.emplace_back(n);
-      int* dst = out.back().data();
-      for (int r = 0; r < n_; ++r) dst[r] = static_cast<int>(src[r]);
+      out.emplace_back(src, src + n);
     }
     return out;
   }
@@ -205,7 +201,7 @@ class HolesSolver {
       return;
     }
 
-    uint32_t availBuf[32];
+    uint32_t availBuf[16];
     int bestIdx = 0;
     int bestCnt = 33;
     uint32_t bestAvail = 0;
@@ -282,23 +278,21 @@ class HolesSolver {
       }
       spilled_ = true;
       spilledSols_.reserve(solCount_ * 2 + 64);
-      const int nMinus1 = n_ - 1;
+      const uint8_t nMinus1 = static_cast<uint8_t>(n_ - 1);
+      uint8_t mir[32];
       for (size_t i = 0; i < solCount_; ++i) {
         const uint8_t* src = g_solBuf + i * n;
-        spilledSols_.emplace_back(n);
-        int* a = spilledSols_.back().data();
-        for (int r = 0; r < n_; ++r) a[r] = static_cast<int>(src[r]);
-        spilledSols_.emplace_back(n);
-        int* b = spilledSols_.back().data();
-        for (int r = 0; r < n_; ++r) b[r] = nMinus1 - static_cast<int>(src[r]);
+        spilledSols_.emplace_back(src, src + n);
+        for (int r = 0; r < n_; ++r) mir[r] = nMinus1 - src[r];
+        spilledSols_.emplace_back(mir, mir + n);
       }
       solCount_ = 0;
     }
-    spilledSols_.emplace_back(cur_, cur_ + n_);
-    spilledSols_.emplace_back(n);
-    int* b = spilledSols_.back().data();
+    int mir[32];
     const int nMinus1 = n_ - 1;
-    for (int r = 0; r < n_; ++r) b[r] = nMinus1 - cur_[r];
+    for (int r = 0; r < n_; ++r) mir[r] = nMinus1 - cur_[r];
+    spilledSols_.emplace_back(cur_, cur_ + n_);
+    spilledSols_.emplace_back(mir, mir + n_);
   }
 
   void dfsNormal(int row, uint32_t cols, uint32_t dLeft, uint32_t dRight) {
@@ -372,16 +366,14 @@ class HolesSolver {
     std::vector<std::vector<int>> out;
     out.reserve(solCount_ * 2);
     const size_t n = static_cast<size_t>(n_);
-    const int nMinus1 = n_ - 1;
+    const uint8_t nMinus1 = static_cast<uint8_t>(n_ - 1);
     const bool debug = snapshotsEnabled();
+    uint8_t mir[32];
     for (size_t i = 0; i < solCount_; ++i) {
       const uint8_t* src = g_solBuf + i * n;
-      out.emplace_back(n);
-      int* a = out.back().data();
-      for (int r = 0; r < n_; ++r) a[r] = static_cast<int>(src[r]);
-      out.emplace_back(n);
-      int* b = out.back().data();
-      for (int r = 0; r < n_; ++r) b[r] = nMinus1 - static_cast<int>(src[r]);
+      out.emplace_back(src, src + n);
+      for (int r = 0; r < n_; ++r) mir[r] = nMinus1 - src[r];
+      out.emplace_back(mir, mir + n);
       if (debug) {
         snapshot(nq::queensOf(out[out.size() - 2]), "solution " + std::to_string(out.size() - 1));
         snapshot(nq::queensOf(out.back()), "solution " + std::to_string(out.size()) + " (mirror)");
