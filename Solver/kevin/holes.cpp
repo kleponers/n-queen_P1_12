@@ -11,42 +11,28 @@ constexpr size_t kKnown[15] = {
 
 struct HolesSolver {
   int n;
-  uint32_t all;
-  uint32_t rowMask[32]{};
+  uint32_t all, rowMask[32]{};
   int cur[32]{}, mir[32]{}, rem[32]{}, matchCol[32]{};
   std::vector<std::vector<int>> res;
 
   explicit HolesSolver(int sz) : n(sz), all((1u << sz) - 1u) {}
 
   inline uint32_t getAvail(int r, uint32_t fc, uint64_t d1, uint64_t d2) const {
-    return rowMask[r] & fc & ~static_cast<uint32_t>(d1 >> (n - 1 - r)) &
-           ~static_cast<uint32_t>(d2 >> r);
+    return rowMask[r] & fc & ~static_cast<uint32_t>(d1 >> (n - 1 - r)) & ~static_cast<uint32_t>(d2 >> r);
   }
-
   bool augment(int r, uint32_t& vis) {
-    uint32_t m = rowMask[r] & ~vis;
-    while (m) {
-      const uint32_t b = m & -m;
-      m ^= b;
-      const int c = __builtin_ctz(b);
-      vis |= b;
-      if (matchCol[c] < 0 || augment(matchCol[c], vis)) {
-        matchCol[c] = r;
-        return true;
-      }
+    for (uint32_t m = rowMask[r] & ~vis; m; ) {
+      uint32_t b = m & -m; m ^= b; vis |= b;
+      int c = __builtin_ctz(b);
+      if (matchCol[c] < 0 || augment(matchCol[c], vis)) { matchCol[c] = r; return true; }
     }
     return false;
   }
-
   bool hasPerfectMatching() {
     for (int c = 0; c < n; ++c) matchCol[c] = -1;
-    for (int r = 0; r < n; ++r) {
-      uint32_t vis = 0;
-      if (!augment(r, vis)) return false;
-    }
+    for (int r = 0; r < n; ++r) { uint32_t vis = 0; if (!augment(r, vis)) return false; }
     return true;
   }
-
   inline void emitMirror() {
     res.emplace_back(cur, cur + n);
     for (int r = 0; r < n; ++r) mir[r] = n - 1 - cur[r];
@@ -56,23 +42,17 @@ struct HolesSolver {
   void dfsEmpty(int row, uint32_t cols, uint32_t dl, uint32_t dr) {
     uint32_t avail = all & ~(cols | dl | dr);
     if (!avail) return;
-    const int next = row + 1;
+    int next = row + 1;
     if (next == n - 1) {
       while (avail) {
-        const uint32_t b = avail & -avail;
-        avail ^= b;
-        const uint32_t last = all & ~((cols | b) | ((dl | b) >> 1) | ((dr | b) << 1));
-        if (last) {
-          cur[row] = __builtin_ctz(b);
-          cur[next] = __builtin_ctz(last);
-          emitMirror();
-        }
+        uint32_t b = avail & -avail; avail ^= b;
+        uint32_t last = all & ~((cols | b) | ((dl | b) >> 1) | ((dr | b) << 1));
+        if (last) { cur[row] = __builtin_ctz(b); cur[next] = __builtin_ctz(last); emitMirror(); }
       }
       return;
     }
     while (avail) {
-      const uint32_t b = avail & -avail;
-      avail ^= b;
+      uint32_t b = avail & -avail; avail ^= b;
       cur[row] = __builtin_ctz(b);
       dfsEmpty(next, cols | b, (dl | b) >> 1, (dr | b) << 1);
     }
@@ -82,20 +62,16 @@ struct HolesSolver {
     if (n == 1) { res.push_back({0}); return; }
     if (n == 2 || n == 3) return;
     if (n <= 14) res.reserve(kKnown[n]);
-    const int half = n >> 1;
+    int half = n >> 1;
     for (int c0 = 0; c0 < half; ++c0) {
-      const uint32_t b0 = 1u << c0;
-      cur[0] = c0;
+      uint32_t b0 = 1u << c0; cur[0] = c0;
       dfsEmpty(1, b0, b0 >> 1, b0 << 1);
     }
     if (n & 1) {
-      const uint32_t b0 = 1u << half;
-      cur[0] = half;
+      uint32_t b0 = 1u << half; cur[0] = half;
       uint32_t a1 = ((1u << half) - 1u) & ~(b0 | (b0 >> 1) | (b0 << 1));
       while (a1) {
-        const uint32_t b1 = a1 & -a1;
-        a1 ^= b1;
-        cur[1] = __builtin_ctz(b1);
+        uint32_t b1 = a1 & -a1; a1 ^= b1; cur[1] = __builtin_ctz(b1);
         dfsEmpty(2, b0 | b1, ((b0 >> 1) | b1) >> 1, ((b0 << 1) | b1) << 1);
       }
     }
@@ -103,58 +79,47 @@ struct HolesSolver {
 
   void dfsMRV(int k, uint32_t fc, uint64_t d1, uint64_t d2) {
     if (k == 1) {
-      const int r = rem[0];
-      const uint32_t avail = getAvail(r, fc, d1, d2);
-      if (avail) { cur[r] = __builtin_ctz(avail); res.emplace_back(cur, cur + n); }
+      int r = rem[0];
+      uint32_t a = getAvail(r, fc, d1, d2);
+      if (a) { cur[r] = __builtin_ctz(a); res.emplace_back(cur, cur + n); }
       return;
     }
     if (k == 2) {
-      const int r0 = rem[0], r1 = rem[1];
+      int r0 = rem[0], r1 = rem[1];
       uint32_t a0 = getAvail(r0, fc, d1, d2), a1 = getAvail(r1, fc, d1, d2);
       if (!a0 || !a1) return;
       while (a0) {
-        const uint32_t b = a0 & -a0;
-        a0 ^= b;
-        const int c0 = __builtin_ctz(b), c1 = __builtin_ctz(fc ^ b);
+        uint32_t b = a0 & -a0; a0 ^= b;
+        int c0 = __builtin_ctz(b), c1 = __builtin_ctz(fc ^ b);
         if ((a1 & (fc ^ b)) && (c0 - r0 != c1 - r1) && (c0 + r0 != c1 + r1)) {
-          cur[r0] = c0; cur[r1] = c1;
-          res.emplace_back(cur, cur + n);
+          cur[r0] = c0; cur[r1] = c1; res.emplace_back(cur, cur + n);
         }
       }
       return;
     }
-
     int bestIdx = -1, bestCnt = 64;
     uint32_t bestMask = 0, seen = 0, multi = 0;
     for (int i = 0; i < k; ++i) {
-      const uint32_t avail = getAvail(rem[i], fc, d1, d2);
-      if (!avail) return;
-      multi |= (seen & avail);
-      seen |= avail;
-      const int cnt = __builtin_popcount(avail);
-      if (cnt < bestCnt) { bestCnt = cnt; bestIdx = i; bestMask = avail; }
+      uint32_t a = getAvail(rem[i], fc, d1, d2);
+      if (!a) return;
+      multi |= (seen & a); seen |= a;
+      int cnt = __builtin_popcount(a);
+      if (cnt < bestCnt) { bestCnt = cnt; bestIdx = i; bestMask = a; }
     }
     if (seen != fc) return;
-
     if (bestCnt > 1) {
-      const uint32_t forced = fc & ~multi;
+      uint32_t forced = fc & ~multi;
       if (forced) {
-        const uint32_t cbit = forced & -forced;
-        for (int i = 0; i < k; ++i) {
-          if (getAvail(rem[i], fc, d1, d2) & cbit) {
-            bestIdx = i; bestMask = cbit; break;
-          }
-        }
+        uint32_t cb = forced & -forced;
+        for (int i = 0; i < k; ++i)
+          if (getAvail(rem[i], fc, d1, d2) & cb) { bestIdx = i; bestMask = cb; break; }
       }
     }
-
-    const int r = rem[bestIdx];
+    int r = rem[bestIdx];
     rem[bestIdx] = rem[k - 1];
     while (bestMask) {
-      const uint32_t b = bestMask & -bestMask;
-      bestMask ^= b;
-      const int c = __builtin_ctz(b);
-      cur[r] = c;
+      uint32_t b = bestMask & -bestMask; bestMask ^= b;
+      int c = __builtin_ctz(b); cur[r] = c;
       dfsMRV(k - 1, fc ^ b, d1 | (1ULL << (c + n - 1 - r)), d2 | (1ULL << (c + r)));
     }
     rem[bestIdx] = r;
@@ -171,14 +136,10 @@ std::vector<std::vector<int>> solveHoles(
   uint32_t colUnion = 0;
   for (int r = 0; r < n; ++r) {
     uint32_t m = 0;
-    for (int c = 0; c < n; ++c) {
-      if (grid[r][c] == '.') m |= (1u << c);
-      else hasHole = true;
-    }
+    for (int c = 0; c < n; ++c)
+      if (grid[r][c] == '.') m |= (1u << c); else hasHole = true;
     if (!m) return {};
-    solver.rowMask[r] = m;
-    colUnion |= m;
-    solver.rem[r] = r;
+    solver.rowMask[r] = m; colUnion |= m; solver.rem[r] = r;
   }
   if (colUnion != solver.all) return {};
   if (!hasHole) { solver.solveEmpty(); return std::move(solver.res); }
