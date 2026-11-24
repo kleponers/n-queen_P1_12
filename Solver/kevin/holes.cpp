@@ -1,80 +1,36 @@
-#include <algorithm>
 #include <cstdint>
 #include <string>
-#include <type_traits>
 #include <vector>
 
 #include "nqueens.h"
 
 namespace {
 
-constexpr long long kSnapshotEvery = 500;
+constexpr size_t kKnown[15] = {
+    0, 1, 0, 0, 2, 10, 4, 40, 92, 352, 724, 2680, 14200, 73712, 365596};
 
-class HolesSolver {
- public:
-  HolesSolver(int n, const std::vector<std::string>& grid)
-      : n_(n), allMask_(n > 0 ? ((1u << n) - 1u) : 0u), grid_(grid) {}
+struct HolesSolver {
+  int n;
+  uint32_t all;
+  uint32_t rowMask[32]{};
+  int cur[32]{}, mir[32]{}, rem[32]{}, matchCol[32]{};
+  std::vector<std::vector<int>> res;
 
-  std::vector<std::vector<int>> solve() {
-    if (n_ <= 0) return {};
+  explicit HolesSolver(int sz) : n(sz), all((1u << sz) - 1u) {}
 
-    int holeCount = 0;
-    uint32_t colUnion = 0;
-    for (int r = 0; r < n_; ++r) {
-      uint32_t mask = 0;
-      for (int c = 0; c < n_; ++c) {
-        if (grid_[r][c] != 'H') {
-          mask |= (1u << c);
-        } else {
-          ++holeCount;
-        }
-      }
-      if (mask == 0) return {};
-      rowMask_[r] = mask;
-      colUnion |= mask;
-    }
-
-    if (colUnion != allMask_) return {};
-
-    if (holeCount == 0) {
-      return solveNormalMirror();
-    }
-
-    // Cek feasibility bipartite matching sebelum backtracking.
-    if (!hasPerfectMatching()) return {};
-
-    for (int r = 0; r < n_; ++r) {
-      cur_[r] = -1;
-      remRows_[r] = r;
-    }
-
-    if (snapshotsEnabled()) {
-      dfsMrv<true>(n_, 0u, 0u, 0u);
-    } else {
-      dfsMrv<false>(n_, 0u, 0u, 0u);
-    }
-    return std::move(solutions_);
+  inline uint32_t getAvail(int r, uint32_t fc, uint64_t d1, uint64_t d2) const {
+    return rowMask[r] & fc & ~static_cast<uint32_t>(d1 >> (n - 1 - r)) &
+           ~static_cast<uint32_t>(d2 >> r);
   }
 
- private:
-  int n_;
-  uint32_t allMask_;
-  const std::vector<std::string>& grid_;
-  uint32_t rowMask_[32]{};
-  int cur_[32]{};
-  int mir_[32]{};
-  int remRows_[32]{};
-  long long deadEnds_ = 0;
-  std::vector<std::vector<int>> solutions_;
-
-  bool kuhnAugment(int r, uint32_t& visited, int matchCol[32]) const {
-    uint32_t avail = rowMask_[r] & ~visited;
-    while (avail) {
-      const uint32_t bit = avail & -avail;
-      avail ^= bit;
-      visited |= bit;
-      const int c = __builtin_ctz(bit);
-      if (matchCol[c] == -1 || kuhnAugment(matchCol[c], visited, matchCol)) {
+  bool augment(int r, uint32_t& vis) {
+    uint32_t m = rowMask[r] & ~vis;
+    while (m) {
+      const uint32_t b = m & -m;
+      m ^= b;
+      const int c = __builtin_ctz(b);
+      vis |= b;
+      if (matchCol[c] < 0 || augment(matchCol[c], vis)) {
         matchCol[c] = r;
         return true;
       }
@@ -82,199 +38,151 @@ class HolesSolver {
     return false;
   }
 
-  bool hasPerfectMatching() const {
-    int matchCol[32];
-    for (int c = 0; c < n_; ++c) matchCol[c] = -1;
-    for (int r = 0; r < n_; ++r) {
-      uint32_t visited = 0;
-      if (!kuhnAugment(r, visited, matchCol)) return false;
+  bool hasPerfectMatching() {
+    for (int c = 0; c < n; ++c) matchCol[c] = -1;
+    for (int r = 0; r < n; ++r) {
+      uint32_t vis = 0;
+      if (!augment(r, vis)) return false;
     }
     return true;
   }
 
-  void recordDeadEnd(const std::string& reason) {
-    if (++deadEnds_ == 1 || deadEnds_ % kSnapshotEvery == 0) {
-      std::vector<std::pair<int, int>> partial;
-      partial.reserve(static_cast<size_t>(n_));
-      for (int r = 0; r < n_; ++r) {
-        if (cur_[r] >= 0) partial.emplace_back(r, cur_[r]);
+  inline void emitMirror() {
+    res.emplace_back(cur, cur + n);
+    for (int r = 0; r < n; ++r) mir[r] = n - 1 - cur[r];
+    res.emplace_back(mir, mir + n);
+  }
+
+  void dfsEmpty(int row, uint32_t cols, uint32_t dl, uint32_t dr) {
+    uint32_t avail = all & ~(cols | dl | dr);
+    if (!avail) return;
+    const int next = row + 1;
+    if (next == n - 1) {
+      while (avail) {
+        const uint32_t b = avail & -avail;
+        avail ^= b;
+        const uint32_t last = all & ~((cols | b) | ((dl | b) >> 1) | ((dr | b) << 1));
+        if (last) {
+          cur[row] = __builtin_ctz(b);
+          cur[next] = __builtin_ctz(last);
+          emitMirror();
+        }
       }
-      snapshot(partial, reason);
+      return;
+    }
+    while (avail) {
+      const uint32_t b = avail & -avail;
+      avail ^= b;
+      cur[row] = __builtin_ctz(b);
+      dfsEmpty(next, cols | b, (dl | b) >> 1, (dr | b) << 1);
     }
   }
 
-  template <bool Debug>
-  void dfsMrv(int rem, uint32_t colMask, uint32_t d1Mask, uint32_t d2Mask) {
-    if (rem == 1) {
-      const int r = remRows_[0];
-      const uint32_t avail =
-          rowMask_[r] & ~(colMask | (d1Mask >> (n_ - 1 - r)) | (d2Mask >> r));
-      if (avail) {
-        cur_[r] = __builtin_ctz(avail);
-        solutions_.emplace_back(cur_, cur_ + n_);
-        if constexpr (Debug) {
-          snapshot(nq::queensOf(solutions_.back()),
-                   "solution " + std::to_string(solutions_.size()));
-          cur_[r] = -1;
+  void solveEmpty() {
+    if (n == 1) { res.push_back({0}); return; }
+    if (n == 2 || n == 3) return;
+    if (n <= 14) res.reserve(kKnown[n]);
+    const int half = n >> 1;
+    for (int c0 = 0; c0 < half; ++c0) {
+      const uint32_t b0 = 1u << c0;
+      cur[0] = c0;
+      dfsEmpty(1, b0, b0 >> 1, b0 << 1);
+    }
+    if (n & 1) {
+      const uint32_t b0 = 1u << half;
+      cur[0] = half;
+      uint32_t a1 = ((1u << half) - 1u) & ~(b0 | (b0 >> 1) | (b0 << 1));
+      while (a1) {
+        const uint32_t b1 = a1 & -a1;
+        a1 ^= b1;
+        cur[1] = __builtin_ctz(b1);
+        dfsEmpty(2, b0 | b1, ((b0 >> 1) | b1) >> 1, ((b0 << 1) | b1) << 1);
+      }
+    }
+  }
+
+  void dfsMRV(int k, uint32_t fc, uint64_t d1, uint64_t d2) {
+    if (k == 1) {
+      const int r = rem[0];
+      const uint32_t avail = getAvail(r, fc, d1, d2);
+      if (avail) { cur[r] = __builtin_ctz(avail); res.emplace_back(cur, cur + n); }
+      return;
+    }
+    if (k == 2) {
+      const int r0 = rem[0], r1 = rem[1];
+      uint32_t a0 = getAvail(r0, fc, d1, d2), a1 = getAvail(r1, fc, d1, d2);
+      if (!a0 || !a1) return;
+      while (a0) {
+        const uint32_t b = a0 & -a0;
+        a0 ^= b;
+        const int c0 = __builtin_ctz(b), c1 = __builtin_ctz(fc ^ b);
+        if ((a1 & (fc ^ b)) && (c0 - r0 != c1 - r1) && (c0 + r0 != c1 + r1)) {
+          cur[r0] = c0; cur[r1] = c1;
+          res.emplace_back(cur, cur + n);
         }
-      } else if constexpr (Debug) {
-        recordDeadEnd("dead end at row " + std::to_string(r));
       }
       return;
     }
 
-    uint32_t availBuf[32];
-    int bestIdx = 0;
-    int bestCnt = 33;
-    uint32_t bestAvail = 0;
-    uint32_t seenOnce = 0;
-    uint32_t seenTwice = 0;
-
-    for (int i = 0; i < rem; ++i) {
-      const int r = remRows_[i];
-      const uint32_t avail =
-          rowMask_[r] & ~(colMask | (d1Mask >> (n_ - 1 - r)) | (d2Mask >> r));
-      if (!avail) {
-        if constexpr (Debug) {
-          recordDeadEnd("pruned: row " + std::to_string(r) + " has 0 legal cells");
-        }
-        return;
-      }
-      availBuf[i] = avail;
-      seenTwice |= (seenOnce & avail);
-      seenOnce |= avail;
+    int bestIdx = -1, bestCnt = 64;
+    uint32_t bestMask = 0, seen = 0, multi = 0;
+    for (int i = 0; i < k; ++i) {
+      const uint32_t avail = getAvail(rem[i], fc, d1, d2);
+      if (!avail) return;
+      multi |= (seen & avail);
+      seen |= avail;
       const int cnt = __builtin_popcount(avail);
-      if (cnt < bestCnt) {
-        bestCnt = cnt;
-        bestIdx = i;
-        bestAvail = avail;
-      }
+      if (cnt < bestCnt) { bestCnt = cnt; bestIdx = i; bestMask = avail; }
     }
-
-    if ((seenOnce | colMask) != allMask_) {
-      if constexpr (Debug) {
-        recordDeadEnd("pruned: an unassigned column has no reachable cell");
-      }
-      return;
-    }
+    if (seen != fc) return;
 
     if (bestCnt > 1) {
-      // Paksa kolom bebas yang hanya bisa diisi oleh satu baris tersisa.
-      const uint32_t uniqueCols = seenOnce & ~seenTwice;
-      if (uniqueCols) {
-        const uint32_t forcedBit = uniqueCols & -uniqueCols;
-        for (int i = 0; i < rem; ++i) {
-          if (availBuf[i] & forcedBit) {
-            bestIdx = i;
-            bestAvail = forcedBit;
-            break;
+      const uint32_t forced = fc & ~multi;
+      if (forced) {
+        const uint32_t cbit = forced & -forced;
+        for (int i = 0; i < k; ++i) {
+          if (getAvail(rem[i], fc, d1, d2) & cbit) {
+            bestIdx = i; bestMask = cbit; break;
           }
         }
       }
     }
 
-    const int r = remRows_[bestIdx];
-    std::swap(remRows_[bestIdx], remRows_[rem - 1]);
-    const int d1Shift = n_ - 1 - r;
-
-    uint32_t avail = bestAvail;
-    while (avail) {
-      const uint32_t bit = avail & -avail;
-      avail ^= bit;
-      cur_[r] = __builtin_ctz(bit);
-      dfsMrv<Debug>(rem - 1, colMask | bit, d1Mask | (bit << d1Shift), d2Mask | (bit << r));
+    const int r = rem[bestIdx];
+    rem[bestIdx] = rem[k - 1];
+    while (bestMask) {
+      const uint32_t b = bestMask & -bestMask;
+      bestMask ^= b;
+      const int c = __builtin_ctz(b);
+      cur[r] = c;
+      dfsMRV(k - 1, fc ^ b, d1 | (1ULL << (c + n - 1 - r)), d2 | (1ULL << (c + r)));
     }
-
-    if constexpr (Debug) cur_[r] = -1;
-    std::swap(remRows_[bestIdx], remRows_[rem - 1]);
-  }
-
-  template <bool Debug>
-  inline void emitPair() {
-    solutions_.emplace_back(cur_, cur_ + n_);
-    for (int r = 0; r < n_; ++r) mir_[r] = n_ - 1 - cur_[r];
-    solutions_.emplace_back(mir_, mir_ + n_);
-    if constexpr (Debug) {
-      snapshot(nq::queensOf(solutions_[solutions_.size() - 2]),
-               "solution " + std::to_string(solutions_.size() - 1));
-      snapshot(nq::queensOf(solutions_.back()),
-               "solution " + std::to_string(solutions_.size()) + " (mirror)");
-    }
-  }
-
-  template <bool Debug>
-  void dfsNormal(int row, uint32_t cols, uint32_t dLeft, uint32_t dRight) {
-    uint32_t avail = allMask_ & ~(cols | dLeft | dRight);
-    if (!avail) return;
-    if (row == n_ - 1) {
-      cur_[row] = __builtin_ctz(avail);
-      emitPair<Debug>();
-      return;
-    }
-    const int nextRow = row + 1;
-    if (nextRow == n_ - 1) {
-      while (avail) {
-        const uint32_t bit = avail & -avail;
-        avail ^= bit;
-        const uint32_t lastAvail =
-            allMask_ & ~((cols | bit) | ((dLeft | bit) >> 1) | ((dRight | bit) << 1));
-        if (lastAvail) {
-          cur_[row] = __builtin_ctz(bit);
-          cur_[nextRow] = __builtin_ctz(lastAvail);
-          emitPair<Debug>();
-        }
-      }
-      return;
-    }
-    while (avail) {
-      const uint32_t bit = avail & -avail;
-      avail ^= bit;
-      cur_[row] = __builtin_ctz(bit);
-      dfsNormal<Debug>(nextRow, cols | bit, (dLeft | bit) >> 1, (dRight | bit) << 1);
-    }
-  }
-
-  std::vector<std::vector<int>> solveNormalMirror() {
-    if (n_ == 1) {
-      solutions_.push_back({0});
-      NQ_SNAPSHOT(nq::queensOf(solutions_[0]), "solution 1");
-      return std::move(solutions_);
-    }
-    if (n_ == 2 || n_ == 3) return {};
-    const auto run = [&](auto debugTag) {
-      constexpr bool Debug = decltype(debugTag)::value;
-      const int half = n_ >> 1;
-      for (int c0 = 0; c0 < half; ++c0) {
-        const uint32_t bit0 = 1u << c0;
-        cur_[0] = c0;
-        dfsNormal<Debug>(1, bit0, bit0 >> 1, bit0 << 1);
-      }
-      if (n_ & 1) {
-        const uint32_t bit0 = 1u << half;
-        cur_[0] = half;
-        const uint32_t cols1 = bit0;
-        const uint32_t dLeft1 = bit0 >> 1;
-        const uint32_t dRight1 = bit0 << 1;
-        uint32_t avail1 = ((1u << half) - 1u) & ~(cols1 | dLeft1 | dRight1);
-        while (avail1) {
-          const uint32_t bit1 = avail1 & -avail1;
-          avail1 ^= bit1;
-          cur_[1] = __builtin_ctz(bit1);
-          dfsNormal<Debug>(2, cols1 | bit1, (dLeft1 | bit1) >> 1, (dRight1 | bit1) << 1);
-        }
-      }
-    };
-    if (snapshotsEnabled()) {
-      run(std::true_type{});
-    } else {
-      run(std::false_type{});
-    }
-    return std::move(solutions_);
+    rem[bestIdx] = r;
   }
 };
 
-}
+}  // namespace
 
-std::vector<std::vector<int>> solveHoles(int n, const std::vector<std::string>& grid) {
-  return HolesSolver(n, grid).solve();
+std::vector<std::vector<int>> solveHoles(
+    int n, const std::vector<std::string>& grid) {
+  if (n <= 0 || static_cast<int>(grid.size()) < n) return {};
+  HolesSolver solver(n);
+  bool hasHole = false;
+  uint32_t colUnion = 0;
+  for (int r = 0; r < n; ++r) {
+    uint32_t m = 0;
+    for (int c = 0; c < n; ++c) {
+      if (grid[r][c] == '.') m |= (1u << c);
+      else hasHole = true;
+    }
+    if (!m) return {};
+    solver.rowMask[r] = m;
+    colUnion |= m;
+    solver.rem[r] = r;
+  }
+  if (colUnion != solver.all) return {};
+  if (!hasHole) { solver.solveEmpty(); return std::move(solver.res); }
+  if (!solver.hasPerfectMatching()) return {};
+  solver.dfsMRV(n, solver.all, 0, 0);
+  return std::move(solver.res);
 }

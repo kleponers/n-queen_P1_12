@@ -1,131 +1,199 @@
 #include <cstdint>
-#include <string>
 #include <vector>
 
 #include "nqueens.h"
 
 namespace {
 
-constexpr long long kSnapshotEvery = 500;
+constexpr size_t kKnown[15] = {
+    0, 1, 0, 0, 2, 10, 4, 40, 92, 352, 724, 2680, 14200, 73712, 365596};
 
-class NormalSolver {
- public:
-  explicit NormalSolver(int n) : n_(n), allMask_((1u << n) - 1u) {}
+struct NormalD4 {
+  int n;
+  uint32_t all;
+  int cur[32]{};
+  std::vector<std::vector<int>> res;
 
-  std::vector<std::vector<int>> solve() {
-    if (n_ <= 0) return {};
-    if (n_ == 1) {
-      std::vector<std::vector<int>> out;
-      out.push_back({0});
-      NQ_SNAPSHOT(nq::queensOf(out[0]), "solution 1");
-      return out;
+  explicit NormalD4(int sz) : n(sz), all((1u << sz) - 1u) {
+    if (sz >= 0 && sz <= 14) res.reserve(kKnown[sz]);
+  }
+
+  inline void emitRot4(const int* a) {
+    int r1[32], r2[32], r3[32];
+    const int m = n - 1;
+    for (int r = 0; r < n; ++r) {
+      const int c = a[r];
+      r1[c] = m - r;
+      r2[m - r] = m - c;
+      r3[m - c] = r;
     }
-    if (n_ == 2 || n_ == 3) return {};
+    res.emplace_back(a, a + n);
+    res.emplace_back(r1, r1 + n);
+    res.emplace_back(r2, r2 + n);
+    res.emplace_back(r3, r3 + n);
+  }
 
-    if (snapshotsEnabled()) {
-      runSearch<true>();
+  inline void emitCorner() {
+    int t[32];
+    for (int r = 0; r < n; ++r) t[cur[r]] = r;
+    if (cur[1] > t[1]) return;
+    int cmp = 0;
+    if (cur[1] == t[1]) {
+      for (int r = 2; r < n; ++r) {
+        if (cur[r] != t[r]) {
+          cmp = (cur[r] < t[r]) ? -1 : 1;
+          break;
+        }
+      }
+      if (cmp > 0) return;
     } else {
-      runSearch<false>();
+      cmp = -1;
     }
-    return std::move(solutions_);
+    emitRot4(cur);
+    if (cmp < 0) emitRot4(t);
   }
 
- private:
-  int n_;
-  uint32_t allMask_;
-  int cur_[32]{};
-  int mir_[32]{};
-  long long deadEnds_ = 0;
-  std::vector<std::vector<int>> solutions_;
-
-  template <bool Debug>
-  inline void emitPair() {
-    solutions_.emplace_back(cur_, cur_ + n_);
-    for (int r = 0; r < n_; ++r) mir_[r] = n_ - 1 - cur_[r];
-    solutions_.emplace_back(mir_, mir_ + n_);
-    if constexpr (Debug) {
-      snapshot(nq::queensOf(solutions_[solutions_.size() - 2]),
-               "solution " + std::to_string(solutions_.size() - 1));
-      snapshot(nq::queensOf(solutions_.back()),
-               "solution " + std::to_string(solutions_.size()) + " (mirror)");
+  inline void emitSide(int c0) {
+    const int m = n - 1;
+    int rL = 0, rR = 0, cB = cur[m];
+    for (int r = 1; r < m; ++r) {
+      if (cur[r] == 0) rL = r;
+      else if (cur[r] == m) rR = r;
     }
-  }
+    const bool tie = (cB == c0 || cB == m - c0 || rL == c0 || rL == m - c0 ||
+                      rR == c0 || rR == m - c0);
+    if (!tie) {
+      emitRot4(cur);
+      int mir[32];
+      for (int r = 0; r < n; ++r) mir[r] = m - cur[r];
+      emitRot4(mir);
+      return;
+    }
 
-  template <bool Debug>
-  void dfs(int row, uint32_t cols, uint32_t dLeft, uint32_t dRight) {
-    uint32_t avail = allMask_ & ~(cols | dLeft | dRight);
-    if (!avail) {
-      if constexpr (Debug) {
-        if (++deadEnds_ == 1 || deadEnds_ % kSnapshotEvery == 0) {
-          std::vector<std::pair<int, int>> partial;
-          partial.reserve(static_cast<size_t>(row));
-          for (int r = 0; r < row; ++r) partial.emplace_back(r, cur_[r]);
-          snapshot(partial, "dead end at row " + std::to_string(row));
+    int sym[8][32];
+    for (int r = 0; r < n; ++r) {
+      const int c = cur[r];
+      sym[0][r] = c;
+      sym[1][c] = m - r;
+      sym[2][m - r] = m - c;
+      sym[3][m - c] = r;
+      sym[4][r] = m - c;
+      sym[5][m - c] = m - r;
+      sym[6][m - r] = c;
+      sym[7][c] = r;
+    }
+    int eqCnt = 1;
+    for (int k = 1; k < 8; ++k) {
+      if (sym[k][0] != c0) continue;
+      int cmp = 0;
+      for (int r = 1; r < n; ++r) {
+        if (sym[k][r] != sym[0][r]) {
+          cmp = (sym[k][r] < sym[0][r]) ? -1 : 1;
+          break;
         }
       }
-      return;
+      if (cmp < 0) return;
+      if (cmp == 0) ++eqCnt;
     }
-
-    if (row == n_ - 1) {
-      cur_[row] = __builtin_ctz(avail);
-      emitPair<Debug>();
-      return;
+    for (int k = 0; k < 8; ++k) {
+      bool dup = false;
+      for (int j = 0; j < k && eqCnt > 1; ++j) {
+        bool same = true;
+        for (int r = 0; r < n; ++r) {
+          if (sym[k][r] != sym[j][r]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) res.emplace_back(sym[k], sym[k] + n);
     }
+  }
 
-    const int nextRow = row + 1;
-    if (nextRow == n_ - 1) {
+  void dfsCorner(int row, uint32_t cols, uint32_t dl, uint32_t dr, int c1) {
+    uint32_t avail = all & ~(cols | dl | dr);
+    if (row < c1) avail &= ~2u;
+    if (!avail) return;
+    const int next = row + 1;
+    if (next == n - 1) {
       while (avail) {
-        const uint32_t bit = avail & -avail;
-        avail ^= bit;
-        const uint32_t lastAvail =
-            allMask_ & ~((cols | bit) | ((dLeft | bit) >> 1) | ((dRight | bit) << 1));
-        if (lastAvail) {
-          cur_[row] = __builtin_ctz(bit);
-          cur_[nextRow] = __builtin_ctz(lastAvail);
-          emitPair<Debug>();
+        const uint32_t b = avail & -avail;
+        avail ^= b;
+        const uint32_t last = all & ~((cols | b) | ((dl | b) >> 1) | ((dr | b) << 1));
+        if (last) {
+          cur[row] = __builtin_ctz(b);
+          cur[next] = __builtin_ctz(last);
+          emitCorner();
         }
       }
       return;
     }
-
     while (avail) {
-      const uint32_t bit = avail & -avail;
-      avail ^= bit;
-      cur_[row] = __builtin_ctz(bit);
-      dfs<Debug>(nextRow, cols | bit, (dLeft | bit) >> 1, (dRight | bit) << 1);
+      const uint32_t b = avail & -avail;
+      avail ^= b;
+      cur[row] = __builtin_ctz(b);
+      dfsCorner(next, cols | b, (dl | b) >> 1, (dr | b) << 1, c1);
     }
   }
 
-  template <bool Debug>
-  void runSearch() {
-    // Simetri cermin: cari setengah kiri baris 0 (dan baris 1 untuk kolom tengah saat n ganjil).
-    const int half = n_ >> 1;
+  void dfsSide(int row, uint32_t cols, uint32_t dl, uint32_t dr,
+               int c0, uint32_t sideMask, uint32_t botMask) {
+    uint32_t avail = all & ~(cols | dl | dr);
+    if (row < c0 || row > n - 1 - c0) avail &= sideMask;
+    if (!avail) return;
+    const int next = row + 1;
+    if (next == n - 1) {
+      while (avail) {
+        const uint32_t b = avail & -avail;
+        avail ^= b;
+        const uint32_t last =
+            botMask & ~((cols | b) | ((dl | b) >> 1) | ((dr | b) << 1));
+        if (last) {
+          cur[row] = __builtin_ctz(b);
+          cur[next] = __builtin_ctz(last);
+          emitSide(c0);
+        }
+      }
+      return;
+    }
+    while (avail) {
+      const uint32_t b = avail & -avail;
+      avail ^= b;
+      cur[row] = __builtin_ctz(b);
+      dfsSide(next, cols | b, (dl | b) >> 1, (dr | b) << 1, c0, sideMask, botMask);
+    }
+  }
 
-    for (int c0 = 0; c0 < half; ++c0) {
-      const uint32_t bit0 = 1u << c0;
-      cur_[0] = c0;
-      dfs<Debug>(1, bit0, bit0 >> 1, bit0 << 1);
+  void run() {
+    cur[0] = 0;
+    for (int c1 = 2; c1 < n; ++c1) {
+      cur[1] = c1;
+      const uint32_t b0 = 1u, b1 = 1u << c1;
+      dfsCorner(2, b0 | b1, ((b0 >> 1) | b1) >> 1, ((b0 << 1) | b1) << 1, c1);
     }
 
-    if (n_ & 1) {
-      const uint32_t bit0 = 1u << half;
-      cur_[0] = half;
-      const uint32_t cols1 = bit0;
-      const uint32_t dLeft1 = bit0 >> 1;
-      const uint32_t dRight1 = bit0 << 1;
-      uint32_t avail1 = ((1u << half) - 1u) & ~(cols1 | dLeft1 | dRight1);
-      while (avail1) {
-        const uint32_t bit1 = avail1 & -avail1;
-        avail1 ^= bit1;
-        cur_[1] = __builtin_ctz(bit1);
-        dfs<Debug>(2, cols1 | bit1, (dLeft1 | bit1) >> 1, (dRight1 | bit1) << 1);
-      }
+    const uint32_t sideMask = all & ~(1u | (1u << (n - 1)));
+    const int half = n >> 1;
+    for (int c0 = 1; c0 < half; ++c0) {
+      cur[0] = c0;
+      const uint32_t b0 = 1u << c0;
+      const uint32_t botMask =
+          all & ~(((1u << c0) - 1u) | (((1u << c0) - 1u) << (n - c0)));
+      dfsSide(1, b0, b0 >> 1, b0 << 1, c0, sideMask, botMask);
     }
   }
 };
 
-}
+}  // namespace
 
 std::vector<std::vector<int>> solveNQueens(int n) {
-  return NormalSolver(n).solve();
+  if (n <= 0 || n == 2 || n == 3) return {};
+  if (n == 1) return {{0}};
+  NormalD4 solver(n);
+  solver.run();
+  return std::move(solver.res);
 }
