@@ -1,254 +1,145 @@
-#include <algorithm>
 #include <cstdint>
-#include <string>
-#include <utility>
-#include <vector>
-
 #include "nqueens.h"
 
 namespace {
-
-constexpr size_t kKnown[15] = {
-    0, 1, 0, 0, 2, 10, 4, 40, 92, 352, 724, 2680, 14200, 73712, 365596};
-
+const size_t kKnown[13] = {0, 1, 0, 0, 2, 10, 4, 40, 92, 352, 724, 2680, 14200};
 using SolList = std::vector<std::vector<std::pair<int, int>>>;
 
-template <int NW>
 struct BS {
-  uint64_t w[NW]{};
-
+  uint64_t w[3];
   inline void set(int i) { w[i >> 6] |= 1ULL << (i & 63); }
   inline void reset(int i) { w[i >> 6] &= ~(1ULL << (i & 63)); }
-
-  inline bool empty() const {
-    for (int i = 0; i < NW; ++i)
-      if (w[i]) return false;
-    return true;
-  }
-
-  inline int popFirst() {
-    for (int i = 0; i < NW; ++i) {
-      if (w[i]) {
-        const int b = __builtin_ctzll(w[i]);
-        w[i] &= w[i] - 1;
-        return (i << 6) | b;
-      }
-    }
+  inline bool empty(int nw) const { for (int i = 0; i < nw; ++i) if (w[i]) return false; return true; }
+  inline int popFirst(int nw) {
+    for (int i = 0; i < nw; ++i) if (w[i]) { int b = __builtin_ctzll(w[i]); w[i] &= w[i] - 1; return (i << 6) | b; }
     return -1;
   }
-
-  inline void andWith(const BS& o) {
-    for (int i = 0; i < NW; ++i) w[i] &= o.w[i];
-  }
-
-  inline void andNot(const BS& o) {
-    for (int i = 0; i < NW; ++i) w[i] &= ~o.w[i];
-  }
+  inline void andWith(const BS& o, int nw) { for (int i = 0; i < nw; ++i) w[i] &= o.w[i]; }
+  inline void andNot(const BS& o, int nw) { for (int i = 0; i < nw; ++i) w[i] &= ~o.w[i]; }
 };
 
-// Fast path untuk papan tanpa wall (N >= 4): simetri cermin + bitmask DFS.
 SolList solveNoWalls(int n) {
-  SolList res;
-  if (n <= 14) res.reserve(kKnown[n]);
-  const uint32_t all = (1u << n) - 1u;
-  int cur[32]{};
-  auto dfs = [&](auto& self, int row, uint32_t cols, uint32_t dl, uint32_t dr) -> void {
-    uint32_t avail = all & ~(cols | dl | dr);
-    if (!avail) return;
-    if (row == n - 1) {
-      cur[row] = __builtin_ctz(avail);
-      std::vector<std::pair<int, int>> a(n), b(n);
-      for (int r = 0; r < n; ++r) {
-        a[r] = {r, cur[r]};
-        b[r] = {r, n - 1 - cur[r]};
+  SolList res; if (n <= 12) res.reserve(kKnown[n]);
+  uint32_t all = (1u << n) - 1u; uint8_t cur[16];
+  auto dfs = [&](auto& self, int r, uint32_t col, uint32_t dl, uint32_t dr) -> void {
+    uint32_t av = all & ~(col | dl | dr);
+    if (r == n - 2) {
+      uint32_t rem2 = all ^ col, fin = rem2 & ~((dl >> 1) | (dr << 1));
+      if ((rem2 & (rem2 << 1)) || !fin) return;
+      if (fin != rem2) av &= rem2 ^ fin;
+      while (av) {
+        uint32_t b = av & -av; av ^= b; cur[r] = __builtin_ctz(b); cur[r + 1] = __builtin_ctz(rem2 ^ b);
+        std::vector<std::pair<int, int>> a(n), m(n);
+        for (int i = 0; i < n; ++i) { a[i] = {i, cur[i]}; m[i] = {i, n - 1 - cur[i]}; }
+        res.push_back(std::move(a)); res.push_back(std::move(m));
       }
-      res.push_back(std::move(a));
-      res.push_back(std::move(b));
       return;
     }
-    while (avail) {
-      const uint32_t b = avail & -avail;
-      avail ^= b;
-      cur[row] = __builtin_ctz(b);
-      self(self, row + 1, cols | b, (dl | b) >> 1, (dr | b) << 1);
-    }
+    while (av) { uint32_t b = av & -av; av ^= b; cur[r] = __builtin_ctz(b); self(self, r + 1, col | b, (dl | b) >> 1, (dr | b) << 1); }
   };
-  const int half = n >> 1;
-  for (int c0 = 0; c0 < half; ++c0) {
-    const uint32_t b0 = 1u << c0;
-    cur[0] = c0;
-    dfs(dfs, 1, b0, b0 >> 1, b0 << 1);
-  }
+  int half = n >> 1;
+  for (int c0 = 0; c0 < half; ++c0) { uint32_t b0 = 1u << c0; cur[0] = c0; dfs(dfs, 1, b0, b0 >> 1, b0 << 1); }
   if (n & 1) {
-    const uint32_t b0 = 1u << half;
-    cur[0] = half;
-    uint32_t a1 = ((1u << half) - 1u) & ~(b0 | (b0 >> 1) | (b0 << 1));
-    while (a1) {
-      const uint32_t b1 = a1 & -a1;
-      a1 ^= b1;
-      cur[1] = __builtin_ctz(b1);
+    uint32_t b0 = 1u << half; cur[0] = half;
+    for (uint32_t a1 = ((1u << half) - 1u) & ~(b0 | (b0 >> 1) | (b0 << 1)); a1; ) {
+      uint32_t b1 = a1 & -a1; a1 ^= b1; cur[1] = __builtin_ctz(b1);
       dfs(dfs, 2, b0 | b1, ((b0 >> 1) | b1) >> 1, ((b0 << 1) | b1) << 1);
     }
   }
   return res;
 }
 
-// Branch-and-Bound Maximum Independent Set dengan Clique-Cover Upper Bound (BBMC).
-template <int NW>
 struct CompSolver {
-  int m, bestSz = 0;
-  std::vector<BS<NW>> adj;
-  BS<NW> cur{};
-  std::vector<std::vector<uint8_t>> sols;
-
-  void expand(BS<NW> P, int curSz) {
-    if (P.empty()) {
-      if (curSz > bestSz) {
-        bestSz = curSz;
-        sols.clear();
-      }
-      if (curSz == bestSz) {
-        std::vector<uint8_t> picked;
-        picked.reserve(curSz);
-        BS<NW> tmp = cur;
-        while (!tmp.empty()) picked.push_back(static_cast<uint8_t>(tmp.popFirst()));
-        sols.push_back(std::move(picked));
-      }
-      return;
-    }
-    int ord[NW * 64], bnd[NW * 64], cnt = 0, col = 0;
-    for (BS<NW> rem = P; !rem.empty(); ) {
+  int m, nw, bestSz = 0;
+  BS adj[144], cur{};
+  std::vector<uint8_t> flat;
+  inline void record(int sz) {
+    if (sz > bestSz) { bestSz = sz; flat.clear(); }
+    if (sz == bestSz) for (BS t = cur; !t.empty(nw); ) flat.push_back(static_cast<uint8_t>(t.popFirst(nw)));
+  }
+  void expand(BS P, int curSz) {
+    if (P.empty(nw)) { record(curSz); return; }
+    BS one = P; int first = one.popFirst(nw);
+    if (one.empty(nw)) { if (curSz + 1 >= bestSz) { cur.set(first); record(curSz + 1); cur.reset(first); } return; }
+    uint8_t ord[144], bnd[144]; int cnt = 0, col = 0, need = bestSz - curSz;
+    for (BS rem = P; !rem.empty(nw); ) {
       ++col;
-      for (BS<NW> q = rem; !q.empty(); ) {
-        const int v = q.popFirst();
-        rem.reset(v);
-        ord[cnt] = v;
-        bnd[cnt++] = col;
-        q.andWith(adj[v]);
+      for (BS q = rem; !q.empty(nw); ) {
+        int v = q.popFirst(nw); rem.reset(v);
+        if (col >= need) { ord[cnt] = v; bnd[cnt++] = col; }
+        q.andWith(adj[v], nw);
       }
     }
     for (int i = cnt - 1; i >= 0 && curSz + bnd[i] >= bestSz; --i) {
-      const int v = ord[i];
-      P.reset(v);
-      BS<NW> nextP = P;
-      nextP.andNot(adj[v]);
-      cur.set(v);
-      expand(nextP, curSz + 1);
-      cur.reset(v);
+      int v = ord[i]; P.reset(v); BS nextP = P; nextP.andNot(adj[v], nw);
+      cur.set(v); expand(nextP, curSz + 1); cur.reset(v);
     }
   }
-
   void solve() {
-    BS<NW> allP{};
-    for (int i = 0; i < m; ++i) allP.set(i);
-    for (BS<NW> g = allP; !g.empty(); ++bestSz) g.andNot(adj[g.popFirst()]);
+    BS allP{}; for (int i = 0; i < m; ++i) allP.set(i);
+    for (BS g = allP; !g.empty(nw); ++bestSz) g.andNot(adj[g.popFirst(nw)], nw);
     expand(allP, 0);
   }
 };
-
-template <int NW>
-void solveComponent(const std::vector<int>& comp, const std::vector<BS<4>>& gAdj,
-                    const std::vector<int>& loc, int& bestSz,
-                    std::vector<std::vector<uint8_t>>& out) {
-  const int m = static_cast<int>(comp.size());
-  CompSolver<NW> cs;
-  cs.m = m;
-  cs.adj.resize(m);
-  for (int i = 0; i < m; ++i) {
-    BS<4> nb = gAdj[comp[i]];
-    while (!nb.empty()) cs.adj[i].set(loc[nb.popFirst()]);
-  }
-  cs.solve();
-  bestSz = cs.bestSz;
-  out = std::move(cs.sols);
-}
-
+struct CompOut { int sz = 0; std::vector<uint8_t> verts, flat; };
 }  // namespace
 
 SolList solveWalled(int n, const std::vector<std::string>& grid) {
   if (n <= 0 || static_cast<int>(grid.size()) < n) return {};
-  std::vector<std::pair<int, int>> cells;
-  int id[16][16];
+  std::vector<std::pair<int, int>> cells; int16_t id[144];
   for (int r = 0; r < n; ++r)
     for (int c = 0; c < n; ++c)
-      id[r][c] = (grid[r][c] == '.') ? (cells.emplace_back(r, c), int(cells.size()) - 1) : -1;
-
-  const int V = static_cast<int>(cells.size());
-  if (V == 0) return {{}};
+      id[r * n + c] = (grid[r][c] == '.') ? (cells.emplace_back(r, c), int16_t(cells.size()) - 1) : -1;
+  int V = static_cast<int>(cells.size());
+  if (!V) return {{}};
   if (V == n * n && n >= 4) return solveNoWalls(n);
 
-  std::vector<BS<4>> gAdj(V);
+  int gnw = (V + 63) >> 6;
+  BS gAdj[144]; for (int v = 0; v < V; ++v) gAdj[v] = {};
   auto linkLine = [&](int r, int c, int dr, int dc) {
-    int run[16], len = 0;
+    uint8_t run[16]; int len = 0;
     auto flush = [&]() {
-      for (int i = 0; i < len; ++i)
-        for (int j = i + 1; j < len; ++j) {
-          gAdj[run[i]].set(run[j]);
-          gAdj[run[j]].set(run[i]);
-        }
+      for (int i = 0; i < len; ++i) for (int j = i + 1; j < len; ++j) { gAdj[run[i]].set(run[j]); gAdj[run[j]].set(run[i]); }
       len = 0;
     };
-    for (; r >= 0 && r < n && c >= 0 && c < n; r += dr, c += dc)
-      if (id[r][c] >= 0) run[len++] = id[r][c];
-      else flush();
+    for (; r >= 0 && r < n && c >= 0 && c < n; r += dr, c += dc) if (id[r * n + c] >= 0) run[len++] = id[r * n + c]; else flush();
     flush();
   };
   for (int i = 0; i < n; ++i) {
-    linkLine(i, 0, 0, 1); linkLine(0, i, 1, 0);
-    linkLine(i, 0, 1, 1); linkLine(i, 0, -1, 1);
+    linkLine(i, 0, 0, 1); linkLine(0, i, 1, 0); linkLine(i, 0, 1, 1); linkLine(i, 0, -1, 1);
     if (i > 0) { linkLine(0, i, 1, 1); linkLine(n - 1, i, -1, 1); }
   }
-
-  std::vector<int> deg(V, 0), loc(V, -1);
-  for (int v = 0; v < V; ++v)
-    for (int w = 0; w < 4; ++w) deg[v] += __builtin_popcountll(gAdj[v].w[w]);
-
-  BS<4> unvis{};
-  for (int v = 0; v < V; ++v) unvis.set(v);
-  std::vector<std::vector<int>> comps;
-  std::vector<std::vector<std::vector<uint8_t>>> compSols;
-  size_t total = 1;
-  int totalQ = 0;
-
-  while (!unvis.empty()) {
-    std::vector<int> comp = {unvis.popFirst()};
+  uint8_t deg[144], loc[144];
+  for (int v = 0; v < V; ++v) { int d = 0; for (int w = 0; w < gnw; ++w) d += __builtin_popcountll(gAdj[v].w[w]); deg[v] = d; }
+  std::vector<CompOut> comps; size_t total = 1; int totalQ = 0;
+  BS unvis{}; for (int v = 0; v < V; ++v) unvis.set(v);
+  while (!unvis.empty(gnw)) {
+    std::vector<uint8_t> comp = {static_cast<uint8_t>(unvis.popFirst(gnw))};
     for (size_t qi = 0; qi < comp.size(); ++qi) {
-      BS<4> nb = gAdj[comp[qi]];
-      nb.andWith(unvis);
-      while (!nb.empty()) {
-        const int u = nb.popFirst();
-        unvis.reset(u);
-        comp.push_back(u);
-      }
+      BS nb = gAdj[comp[qi]]; nb.andWith(unvis, gnw);
+      while (!nb.empty(gnw)) { int u = nb.popFirst(gnw); unvis.reset(u); comp.push_back(u); }
     }
-    std::sort(comp.begin(), comp.end(), [&](int a, int b) { return deg[a] < deg[b]; });
-    const int m = static_cast<int>(comp.size());
+    int m = static_cast<int>(comp.size());
+    for (int i = 1; i < m; ++i) {
+      uint8_t x = comp[i]; int j = i - 1;
+      while (j >= 0 && deg[comp[j]] > deg[x]) { comp[j + 1] = comp[j]; --j; }
+      comp[j + 1] = x;
+    }
     for (int i = 0; i < m; ++i) loc[comp[i]] = i;
-
-    int bestSz = 0;
-    std::vector<std::vector<uint8_t>> sols;
-    if (m <= 64) solveComponent<1>(comp, gAdj, loc, bestSz, sols);
-    else if (m <= 128) solveComponent<2>(comp, gAdj, loc, bestSz, sols);
-    else if (m <= 192) solveComponent<3>(comp, gAdj, loc, bestSz, sols);
-    else solveComponent<4>(comp, gAdj, loc, bestSz, sols);
-
-    total *= sols.size();
-    totalQ += bestSz;
-    comps.push_back(std::move(comp));
-    compSols.push_back(std::move(sols));
+    CompSolver cs; cs.m = m; cs.nw = (m + 63) >> 6;
+    for (int i = 0; i < m; ++i) { cs.adj[i] = {}; for (BS nb = gAdj[comp[i]]; !nb.empty(gnw); ) cs.adj[i].set(loc[nb.popFirst(gnw)]); }
+    cs.solve();
+    total *= (cs.bestSz ? cs.flat.size() / cs.bestSz : 1); totalQ += cs.bestSz;
+    comps.push_back({cs.bestSz, std::move(comp), std::move(cs.flat)});
   }
-
-  SolList res;
-  res.reserve(total);
-  std::vector<std::pair<int, int>> buf;
-  buf.reserve(totalQ);
+  SolList res; res.reserve(total);
+  std::vector<std::pair<int, int>> buf; buf.reserve(totalQ);
   auto combine = [&](auto& self, size_t idx) -> void {
     if (idx == comps.size()) { res.push_back(buf); return; }
-    const size_t base = buf.size();
-    for (const auto& picked : compSols[idx]) {
-      for (uint8_t v : picked) buf.push_back(cells[comps[idx][v]]);
-      self(self, idx + 1);
-      buf.resize(base);
+    const auto& co = comps[idx]; size_t base = buf.size();
+    for (size_t off = 0; off < co.flat.size(); off += co.sz) {
+      for (int i = 0; i < co.sz; ++i) buf.push_back(cells[co.verts[co.flat[off + i]]]);
+      self(self, idx + 1); buf.resize(base);
     }
   };
   combine(combine, 0);

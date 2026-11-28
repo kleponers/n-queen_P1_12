@@ -1,148 +1,95 @@
-#include <algorithm>
 #include <cstdint>
-#include <vector>
-
 #include "nqueens.h"
 
 namespace {
-
-constexpr size_t kKnown[15] = {
-    0, 1, 0, 0, 2, 10, 4, 40, 92, 352, 724, 2680, 14200, 73712, 365596};
+const size_t kKnown[13] = {0, 1, 0, 0, 2, 10, 4, 40, 92, 352, 724, 2680, 14200};
 
 struct NormalD4 {
-  int n;
-  uint32_t all;
-  int cur[32]{};
+  int n, m, lastSide;
+  uint32_t full, edges, side;
+  uint8_t cur[16];
+  uint16_t allow[16];
   std::vector<std::vector<int>> res;
 
-  explicit NormalD4(int sz) : n(sz), all((1u << sz) - 1u) {
-    if (sz >= 0 && sz <= 14) res.reserve(kKnown[sz]);
+  explicit NormalD4(int sz)
+      : n(sz), m(sz - 1), full((1u << sz) - 1u), edges(1u | (1u << (sz - 1))), side(full & ~edges) {
+    if (sz <= 12) res.reserve(kKnown[sz]);
   }
-
-  inline void emitRot4(const int* a) {
-    int r1[32], r2[32], r3[32], m = n - 1;
-    for (int r = 0; r < n; ++r) {
-      int c = a[r];
-      r1[c] = m - r;
-      r2[m - r] = m - c;
-      r3[m - c] = r;
-    }
-    res.emplace_back(a, a + n);
-    res.emplace_back(r1, r1 + n);
-    res.emplace_back(r2, r2 + n);
-    res.emplace_back(r3, r3 + n);
+  inline bool lt(const uint8_t* a, const uint8_t* b) const {
+    for (int r = 0; r < n; ++r) if (a[r] != b[r]) return a[r] < b[r];
+    return false;
   }
-
-  inline void emitCorner() {
-    int t[32];
-    for (int r = 0; r < n; ++r) t[cur[r]] = r;
-    if (cur[1] > t[1]) return;
-    if (cur[1] == t[1]) {
-      if (std::lexicographical_compare(t, t + n, cur, cur + n)) return;
-      emitRot4(cur);
-      if (!std::equal(cur, cur + n, t)) emitRot4(t);
-      return;
-    }
-    emitRot4(cur);
-    emitRot4(t);
+  inline bool eq(const uint8_t* a, const uint8_t* b) const {
+    for (int r = 0; r < n; ++r) if (a[r] != b[r]) return false;
+    return true;
   }
-
-  inline void emitSide(int c0) {
-    int m = n - 1, rL = 0, rR = 0, cB = cur[m];
-    for (int r = 1; r < m; ++r) {
-      if (cur[r] == 0) rL = r;
-      else if (cur[r] == m) rR = r;
-    }
-    if (cB != c0 && cB != m - c0 && rL != c0 && rL != m - c0 && rR != c0 && rR != m - c0) {
-      int mir[32];
-      for (int r = 0; r < n; ++r) mir[r] = m - cur[r];
-      emitRot4(cur);
-      emitRot4(mir);
-      return;
-    }
-    int sym[8][32];
+  inline void emitPair(const uint8_t* p) {
+    res.emplace_back(p, p + n);
+    uint8_t b[16]; for (int r = 0; r < n; ++r) b[r] = m - p[r];
+    res.emplace_back(b, b + n);
+  }
+  void emitOrbit() {
+    uint8_t t[16], r90[16], ud[16], r180[16], r270[16], r270m[16];
     for (int r = 0; r < n; ++r) {
       int c = cur[r];
-      sym[0][r] = c;       sym[1][c] = m - r;     sym[2][m - r] = m - c; sym[3][m - c] = r;
-      sym[4][r] = m - c;   sym[5][m - c] = m - r; sym[6][m - r] = c;     sym[7][c] = r;
+      t[c] = r; r90[c] = m - r; ud[m - r] = c; r180[m - r] = m - c; r270[m - c] = r; r270m[m - c] = m - r;
     }
-    int eqCnt = 1;
-    for (int k = 1; k < 8; ++k) {
-      if (sym[k][0] != c0) continue;
-      if (std::lexicographical_compare(sym[k], sym[k] + n, sym[0], sym[0] + n)) return;
-      if (std::equal(sym[k], sym[k] + n, sym[0])) ++eqCnt;
-    }
-    for (int k = 0; k < 8; ++k) {
-      bool dup = false;
-      for (int j = 0; j < k && eqCnt > 1 && !dup; ++j)
-        dup = std::equal(sym[k], sym[k] + n, sym[j]);
-      if (!dup) res.emplace_back(sym[k], sym[k] + n);
-    }
+    if (cur[0] != 0 && (lt(r90, cur) || lt(t, cur) || lt(ud, cur) ||
+                        lt(r180, cur) || lt(r270, cur) || lt(r270m, cur))) return;
+    emitPair(cur);
+    if (eq(r90, cur)) return;
+    emitPair(r90);
+    if (eq(r180, cur)) return;
+    emitPair(r180); emitPair(r270);
   }
-
-  void dfsCorner(int row, uint32_t cols, uint32_t dl, uint32_t dr, int c1) {
-    uint32_t avail = all & ~(cols | dl | dr);
-    if (row < c1) avail &= ~2u;
-    if (!avail) return;
-    int next = row + 1;
-    if (next == n - 1) {
-      while (avail) {
-        uint32_t b = avail & -avail; avail ^= b;
-        uint32_t last = all & ~((cols | b) | ((dl | b) >> 1) | ((dr | b) << 1));
-        if (last) { cur[row] = __builtin_ctz(b); cur[next] = __builtin_ctz(last); emitCorner(); }
+  inline uint32_t cands(int r, uint32_t col, uint32_t dl, uint32_t dr) const {
+    uint32_t av = allow[r] & ~(col | dl | dr);
+    if (r == lastSide) {
+      uint32_t need = edges & ~col;
+      if (need == edges) return 0;
+      if (need) av &= need;
+    }
+    return av;
+  }
+  void dfs(int r, uint32_t col, uint32_t dl, uint32_t dr, uint32_t av) {
+    if (r + 1 == m) {
+      uint32_t rem = full ^ col;
+      if (rem & (rem << 1)) return;
+      uint32_t fin = allow[m] & rem & ~((dl >> 1) | (dr << 1));
+      if (!fin) return;
+      if (fin != rem) av &= rem ^ fin;
+      while (av) {
+        uint32_t q = av & -av; av ^= q;
+        cur[r] = __builtin_ctz(q); cur[m] = __builtin_ctz(rem ^ q); emitOrbit();
       }
       return;
     }
-    while (avail) {
-      uint32_t b = avail & -avail; avail ^= b;
-      cur[row] = __builtin_ctz(b);
-      dfsCorner(next, cols | b, (dl | b) >> 1, (dr | b) << 1, c1);
+    while (av) {
+      uint32_t q = av & -av; av ^= q;
+      uint32_t nc = col | q, ndl = (dl | q) >> 1, ndr = (dr | q) << 1;
+      if (uint32_t nav = cands(r + 1, nc, ndl, ndr)) { cur[r] = __builtin_ctz(q); dfs(r + 1, nc, ndl, ndr, nav); }
     }
   }
-
-  void dfsSide(int row, uint32_t cols, uint32_t dl, uint32_t dr,
-               int c0, uint32_t sideMask, uint32_t botMask) {
-    uint32_t avail = all & ~(cols | dl | dr);
-    if (row < c0 || row > n - 1 - c0) avail &= sideMask;
-    if (!avail) return;
-    int next = row + 1;
-    if (next == n - 1) {
-      while (avail) {
-        uint32_t b = avail & -avail; avail ^= b;
-        uint32_t last = botMask & ~((cols | b) | ((dl | b) >> 1) | ((dr | b) << 1));
-        if (last) { cur[row] = __builtin_ctz(b); cur[next] = __builtin_ctz(last); emitSide(c0); }
-      }
-      return;
-    }
-    while (avail) {
-      uint32_t b = avail & -avail; avail ^= b;
-      cur[row] = __builtin_ctz(b);
-      dfsSide(next, cols | b, (dl | b) >> 1, (dr | b) << 1, c0, sideMask, botMask);
-    }
-  }
-
   void run() {
-    cur[0] = 0;
-    for (int c1 = 2; c1 < n; ++c1) {
-      cur[1] = c1;
-      uint32_t b0 = 1u, b1 = 1u << c1;
-      dfsCorner(2, b0 | b1, ((b0 >> 1) | b1) >> 1, ((b0 << 1) | b1) << 1, c1);
+    for (int r = 0; r < n; ++r) allow[r] = full;
+    lastSide = m; cur[0] = 0;
+    for (uint32_t av1 = cands(1, 1u, 0u, 2u); av1; ) {
+      uint32_t q = av1 & -av1; av1 ^= q; int c1 = __builtin_ctz(q); cur[1] = c1; allow[c1] &= ~2u;
+      uint32_t nc = 1u | q, ndl = q >> 1, ndr = (2u | q) << 1;
+      if (uint32_t av2 = cands(2, nc, ndl, ndr)) dfs(2, nc, ndl, ndr, av2);
     }
-    uint32_t sideMask = all & ~(1u | (1u << (n - 1)));
-    for (int c0 = 1, half = n >> 1; c0 < half; ++c0) {
-      cur[0] = c0;
-      uint32_t b0 = 1u << c0, edge = (1u << c0) - 1u;
-      dfsSide(1, b0, b0 >> 1, b0 << 1, c0, sideMask, all & ~(edge | (edge << (n - c0))));
+    for (int c0 = 1; c0 < (n >> 1); ++c0) {
+      lastSide = m - c0; uint32_t e = (1u << c0) - 1u, b0 = 1u << c0;
+      for (int r = 1; r < m; ++r) allow[r] = (r < c0 || r > lastSide) ? side : full;
+      allow[m] = full & ~(e | (e << (n - c0))); cur[0] = c0;
+      if (uint32_t av1 = cands(1, b0, b0 >> 1, b0 << 1)) dfs(1, b0, b0 >> 1, b0 << 1, av1);
     }
   }
 };
-
 }  // namespace
 
 std::vector<std::vector<int>> solveNQueens(int n) {
-  if (n <= 0 || n == 2 || n == 3) return {};
   if (n == 1) return {{0}};
-  NormalD4 solver(n);
-  solver.run();
-  return std::move(solver.res);
+  if (n < 4) return {};
+  NormalD4 s(n); s.run(); return std::move(s.res);
 }
