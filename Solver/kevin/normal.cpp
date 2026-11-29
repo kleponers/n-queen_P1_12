@@ -2,94 +2,116 @@
 #include "nqueens.h"
 
 namespace {
-const size_t kKnown[13] = {0, 1, 0, 0, 2, 10, 4, 40, 92, 352, 724, 2680, 14200};
 
+template <int N>
 struct NormalD4 {
-  int n, m, lastSide;
-  uint32_t full, edges, side;
-  uint8_t cur[16];
-  uint16_t allow[16];
+  static constexpr int M = N - 1;
+  static constexpr uint32_t kFull = (1u << N) - 1u;
+  static constexpr uint32_t kEdges = 1u | (1u << M);
+  static constexpr uint32_t kSide = kFull & ~kEdges;
+  static constexpr uint64_t kMir = (0x111111111111ULL >> (4 * (12 - N))) * M;
+  static constexpr size_t kCap = N == 4 ? 2 : N == 5 ? 10 : N == 6 ? 4 : N == 7 ? 40
+      : N == 8 ? 92 : N == 9 ? 352 : N == 10 ? 724 : N == 11 ? 2680 : 14200;
+
+  uint8_t cur[N];
+  uint16_t allow[N];
+  int lastSide;
   std::vector<std::vector<int>> res;
 
-  explicit NormalD4(int sz)
-      : n(sz), m(sz - 1), full((1u << sz) - 1u), edges(1u | (1u << (sz - 1))), side(full & ~edges) {
-    if (sz <= 12) res.reserve(kKnown[sz]);
+  NormalD4() { res.reserve(kCap); }
+
+  static inline uint64_t revRows(uint64_t k) {
+    k = ((k & 0x0f0f0f0f0f0f0f0fULL) << 4) | ((k >> 4) & 0x0f0f0f0f0f0f0f0fULL);
+    k = ((k & 0x00ff00ff00ff00ffULL) << 8) | ((k >> 8) & 0x00ff00ff00ff00ffULL);
+    k = ((k & 0x0000ffff0000ffffULL) << 16) | ((k >> 16) & 0x0000ffff0000ffffULL);
+    return ((k << 32) | (k >> 32)) >> (64 - 4 * N);
   }
-  inline bool lt(const uint8_t* a, const uint8_t* b) const {
-    for (int r = 0; r < n; ++r) if (a[r] != b[r]) return a[r] < b[r];
-    return false;
+
+  inline void emitPair(uint64_t k) {
+    int a[N];
+    for (int r = M; r >= 0; --r) { a[r] = int(k & 15); k >>= 4; }
+    res.emplace_back(a, a + N);
+    for (int r = 0; r < N; ++r) a[r] = M - a[r];
+    res.emplace_back(a, a + N);
   }
-  inline bool eq(const uint8_t* a, const uint8_t* b) const {
-    for (int r = 0; r < n; ++r) if (a[r] != b[r]) return false;
-    return true;
-  }
-  inline void emitPair(const uint8_t* p) {
-    res.emplace_back(p, p + n);
-    uint8_t b[16]; for (int r = 0; r < n; ++r) b[r] = m - p[r];
-    res.emplace_back(b, b + n);
-  }
-  void emitOrbit() {
-    uint8_t t[16], r90[16], ud[16], r180[16], r270[16], r270m[16];
-    for (int r = 0; r < n; ++r) {
-      int c = cur[r];
-      t[c] = r; r90[c] = m - r; ud[m - r] = c; r180[m - r] = m - c; r270[m - c] = r; r270m[m - c] = m - r;
+
+  inline void emitOrbit() {
+    uint64_t o = 0, t = 0;
+    for (int r = 0; r < N; ++r) {
+      o = (o << 4) | cur[r];
+      t |= uint64_t(r) << (4 * (M - cur[r]));
     }
-    if (cur[0] != 0 && (lt(r90, cur) || lt(t, cur) || lt(ud, cur) ||
-                        lt(r180, cur) || lt(r270, cur) || lt(r270m, cur))) return;
-    emitPair(cur);
-    if (eq(r90, cur)) return;
+    uint64_t r90 = kMir - t, ud = revRows(o), r180 = kMir - ud, r270 = revRows(t);
+    if (cur[0] != 0 && (r90 < o || t < o || ud < o || r180 < o || r270 < o || kMir - r270 < o))
+      return;
+    emitPair(o);
+    if (r90 == o) return;
     emitPair(r90);
-    if (eq(r180, cur)) return;
-    emitPair(r180); emitPair(r270);
+    if (r180 == o) return;
+    emitPair(r180);
+    emitPair(r270);
   }
+
   inline uint32_t cands(int r, uint32_t col, uint32_t dl, uint32_t dr) const {
     uint32_t av = allow[r] & ~(col | dl | dr);
     if (r == lastSide) {
-      uint32_t need = edges & ~col;
-      if (need == edges) return 0;
+      uint32_t need = kEdges & ~col;
+      if (need == kEdges) return 0;
       if (need) av &= need;
     }
     return av;
   }
-  void dfs(int r, uint32_t col, uint32_t dl, uint32_t dr, uint32_t av) {
-    if (r + 1 == m) {
-      uint32_t rem = full ^ col;
+
+  template <int Row>
+  void visit(uint32_t col, uint32_t dl, uint32_t dr, uint32_t av) {
+    if constexpr (Row + 1 == M) {
+      uint32_t rem = kFull ^ col;
       if (rem & (rem << 1)) return;
-      uint32_t fin = allow[m] & rem & ~((dl >> 1) | (dr << 1));
+      uint32_t fin = allow[M] & rem & ~((dl >> 1) | (dr << 1));
       if (!fin) return;
       if (fin != rem) av &= rem ^ fin;
       while (av) {
         uint32_t q = av & -av; av ^= q;
-        cur[r] = __builtin_ctz(q); cur[m] = __builtin_ctz(rem ^ q); emitOrbit();
+        cur[Row] = __builtin_ctz(q); cur[M] = __builtin_ctz(rem ^ q);
+        emitOrbit();
       }
-      return;
-    }
-    while (av) {
-      uint32_t q = av & -av; av ^= q;
-      uint32_t nc = col | q, ndl = (dl | q) >> 1, ndr = (dr | q) << 1;
-      if (uint32_t nav = cands(r + 1, nc, ndl, ndr)) { cur[r] = __builtin_ctz(q); dfs(r + 1, nc, ndl, ndr, nav); }
+    } else {
+      while (av) {
+        uint32_t q = av & -av; av ^= q;
+        uint32_t nc = col | q, ndl = (dl | q) >> 1, ndr = (dr | q) << 1;
+        uint32_t nav = cands(Row + 1, nc, ndl, ndr);
+        if (nav) { cur[Row] = __builtin_ctz(q); visit<Row + 1>(nc, ndl, ndr, nav); }
+      }
     }
   }
-  void run() {
-    for (int r = 0; r < n; ++r) allow[r] = full;
-    lastSide = m; cur[0] = 0;
+
+  std::vector<std::vector<int>> run() {
+    for (int r = 0; r < N; ++r) allow[r] = kFull;
+    lastSide = M; cur[0] = 0;
     for (uint32_t av1 = cands(1, 1u, 0u, 2u); av1; ) {
-      uint32_t q = av1 & -av1; av1 ^= q; int c1 = __builtin_ctz(q); cur[1] = c1; allow[c1] &= ~2u;
+      uint32_t q = av1 & -av1; av1 ^= q;
+      int c1 = __builtin_ctz(q); cur[1] = c1; allow[c1] &= ~2u;
       uint32_t nc = 1u | q, ndl = q >> 1, ndr = (2u | q) << 1;
-      if (uint32_t av2 = cands(2, nc, ndl, ndr)) dfs(2, nc, ndl, ndr, av2);
+      if (uint32_t av2 = cands(2, nc, ndl, ndr)) visit<2>(nc, ndl, ndr, av2);
     }
-    for (int c0 = 1; c0 < (n >> 1); ++c0) {
-      lastSide = m - c0; uint32_t e = (1u << c0) - 1u, b0 = 1u << c0;
-      for (int r = 1; r < m; ++r) allow[r] = (r < c0 || r > lastSide) ? side : full;
-      allow[m] = full & ~(e | (e << (n - c0))); cur[0] = c0;
-      if (uint32_t av1 = cands(1, b0, b0 >> 1, b0 << 1)) dfs(1, b0, b0 >> 1, b0 << 1, av1);
+    for (int c0 = 1; c0 < (N >> 1); ++c0) {
+      lastSide = M - c0; uint32_t e = (1u << c0) - 1u, b0 = 1u << c0;
+      for (int r = 1; r < M; ++r) allow[r] = (r < c0 || r > lastSide) ? kSide : kFull;
+      allow[M] = kFull & ~(e | (e << (N - c0))); cur[0] = c0;
+      if (uint32_t av1 = cands(1, b0, b0 >> 1, b0 << 1)) visit<1>(b0, b0 >> 1, b0 << 1, av1);
     }
+    return std::move(res);
   }
 };
 }  // namespace
 
 std::vector<std::vector<int>> solveNQueens(int n) {
-  if (n == 1) return {{0}};
-  if (n < 4) return {};
-  NormalD4 s(n); s.run(); return std::move(s.res);
+  switch (n) {
+    case 1: return {{0}};
+    case 4: return NormalD4<4>().run();   case 5: return NormalD4<5>().run();
+    case 6: return NormalD4<6>().run();   case 7: return NormalD4<7>().run();
+    case 8: return NormalD4<8>().run();   case 9: return NormalD4<9>().run();
+    case 10: return NormalD4<10>().run(); case 11: return NormalD4<11>().run();
+    case 12: return NormalD4<12>().run(); default: return {};
+  }
 }
