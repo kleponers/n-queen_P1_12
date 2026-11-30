@@ -28,13 +28,17 @@ struct NormalD4 {
   }
 
   inline void emitPair(uint64_t k) {
-    int a[N];
-    for (int r = M; r >= 0; --r) { a[r] = int(k & 15); k >>= 4; }
-    res.emplace_back(a, a + N);
-    for (int r = 0; r < N; ++r) a[r] = M - a[r];
-    res.emplace_back(a, a + N);
+    auto& a = res.emplace_back(N);
+    auto& b = res.emplace_back(N);
+    for (int r = M; r >= 0; --r) {
+      int c = int(k & 15);
+      k >>= 4;
+      a[r] = c;
+      b[r] = M - c;
+    }
   }
 
+  template <bool Corner>
   inline void emitOrbit() {
     uint64_t o = 0, t = 0;
     for (int r = 0; r < N; ++r) {
@@ -42,27 +46,36 @@ struct NormalD4 {
       t |= uint64_t(r) << (4 * (M - cur[r]));
     }
     uint64_t r90 = kMir - t, ud = revRows(o), r180 = kMir - ud, r270 = revRows(t);
-    if (cur[0] != 0 && (r90 < o || t < o || ud < o || r180 < o || r270 < o || kMir - r270 < o))
-      return;
-    emitPair(o);
-    if (r90 == o) return;
-    emitPair(r90);
-    if (r180 == o) return;
-    emitPair(r180);
-    emitPair(r270);
+    if constexpr (!Corner) {
+      if (r90 < o || t < o || ud < o || r180 < o || r270 < o || kMir - r270 < o) return;
+      emitPair(o);
+      if (r90 == o) return;
+      emitPair(r90);
+      if (r180 == o) return;
+      emitPair(r180);
+      emitPair(r270);
+    } else {
+      emitPair(o);
+      emitPair(r90);
+      emitPair(r180);
+      emitPair(r270);
+    }
   }
 
+  template <bool Corner>
   inline uint32_t cands(int r, uint32_t col, uint32_t dl, uint32_t dr) const {
     uint32_t av = allow[r] & ~(col | dl | dr);
-    if (r == lastSide) {
-      uint32_t need = kEdges & ~col;
-      if (need == kEdges) return 0;
-      if (need) av &= need;
+    if constexpr (!Corner) {
+      if (r == lastSide) {
+        uint32_t need = kEdges & ~col;
+        if (need == kEdges) return 0;
+        if (need) av &= need;
+      }
     }
     return av;
   }
 
-  template <int Row>
+  template <int Row, bool Corner>
   void visit(uint32_t col, uint32_t dl, uint32_t dr, uint32_t av) {
     if constexpr (Row + 1 == M) {
       uint32_t rem = kFull ^ col;
@@ -72,15 +85,45 @@ struct NormalD4 {
       if (fin != rem) av &= rem ^ fin;
       while (av) {
         uint32_t q = av & -av; av ^= q;
-        cur[Row] = __builtin_ctz(q); cur[M] = __builtin_ctz(rem ^ q);
-        emitOrbit();
+        cur[Row] = __builtin_ctz(q);
+        cur[M] = __builtin_ctz(rem ^ q);
+        emitOrbit<Corner>();
+      }
+    } else if constexpr (Row + 2 == M) {
+      while (av) {
+        uint32_t q = av & -av; av ^= q;
+        uint32_t nc = col | q, ndl = (dl | q) >> 1, ndr = (dr | q) << 1;
+        uint32_t rem = kFull ^ nc;
+        if (rem & (rem << 1)) continue;
+        uint32_t fin = allow[M] & rem & ~((ndl >> 1) | (ndr << 1));
+        if (!fin) continue;
+        uint32_t av1 = cands<Corner>(Row + 1, nc, ndl, ndr);
+        if (fin != rem) av1 &= rem ^ fin;
+        if (!av1) continue;
+        cur[Row] = __builtin_ctz(q);
+        while (av1) {
+          uint32_t q1 = av1 & -av1; av1 ^= q1;
+          cur[Row + 1] = __builtin_ctz(q1);
+          cur[M] = __builtin_ctz(rem ^ q1);
+          emitOrbit<Corner>();
+        }
       }
     } else {
       while (av) {
         uint32_t q = av & -av; av ^= q;
-        uint32_t nc = col | q, ndl = (dl | q) >> 1, ndr = (dr | q) << 1;
-        uint32_t nav = cands(Row + 1, nc, ndl, ndr);
-        if (nav) { cur[Row] = __builtin_ctz(q); visit<Row + 1>(nc, ndl, ndr, nav); }
+        uint32_t nc1 = col | q, dl1 = (dl | q) >> 1, dr1 = (dr | q) << 1;
+        uint32_t av1 = cands<Corner>(Row + 1, nc1, dl1, dr1);
+        if (!av1) continue;
+        cur[Row] = __builtin_ctz(q);
+        while (av1) {
+          uint32_t q1 = av1 & -av1; av1 ^= q1;
+          uint32_t nc2 = nc1 | q1, dl2 = (dl1 | q1) >> 1, dr2 = (dr1 | q1) << 1;
+          uint32_t av2 = cands<Corner>(Row + 2, nc2, dl2, dr2);
+          if (av2) {
+            cur[Row + 1] = __builtin_ctz(q1);
+            visit<Row + 2, Corner>(nc2, dl2, dr2, av2);
+          }
+        }
       }
     }
   }
@@ -88,17 +131,17 @@ struct NormalD4 {
   std::vector<std::vector<int>> run() {
     for (int r = 0; r < N; ++r) allow[r] = kFull;
     lastSide = M; cur[0] = 0;
-    for (uint32_t av1 = cands(1, 1u, 0u, 2u); av1; ) {
+    for (uint32_t av1 = cands<true>(1, 1u, 0u, 2u); av1; ) {
       uint32_t q = av1 & -av1; av1 ^= q;
       int c1 = __builtin_ctz(q); cur[1] = c1; allow[c1] &= ~2u;
       uint32_t nc = 1u | q, ndl = q >> 1, ndr = (2u | q) << 1;
-      if (uint32_t av2 = cands(2, nc, ndl, ndr)) visit<2>(nc, ndl, ndr, av2);
+      if (uint32_t av2 = cands<true>(2, nc, ndl, ndr)) visit<2, true>(nc, ndl, ndr, av2);
     }
     for (int c0 = 1; c0 < (N >> 1); ++c0) {
       lastSide = M - c0; uint32_t e = (1u << c0) - 1u, b0 = 1u << c0;
       for (int r = 1; r < M; ++r) allow[r] = (r < c0 || r > lastSide) ? kSide : kFull;
       allow[M] = kFull & ~(e | (e << (N - c0))); cur[0] = c0;
-      if (uint32_t av1 = cands(1, b0, b0 >> 1, b0 << 1)) visit<1>(b0, b0 >> 1, b0 << 1, av1);
+      if (uint32_t av1 = cands<false>(1, b0, b0 >> 1, b0 << 1)) visit<1, false>(b0, b0 >> 1, b0 << 1, av1);
     }
     return std::move(res);
   }

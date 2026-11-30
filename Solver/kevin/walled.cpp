@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include "nqueens.h"
 
@@ -5,21 +6,70 @@ namespace {
 
 using SolList = std::vector<std::vector<std::pair<int, int>>>;
 
-struct WalledRowSearch {
+inline int emptyBoardCap(int n) {
+  constexpr uint64_t lo = 2ULL | (10ULL << 8) | (4ULL << 16) | (40ULL << 24) | (92ULL << 32);
+  constexpr uint64_t hi = 352ULL | (724ULL << 16) | (2680ULL << 32) | (14200ULL << 48);
+  return n <= 8 ? int((lo >> (8 * (n - 4))) & 0xff) : int((hi >> (16 * (n - 9))) & 0xffff);
+}
+
+SolList solveNoWalls(int n) {
+  SolList res;
+  if (n >= 4 && n <= 12) res.reserve(emptyBoardCap(n));
+  uint32_t all = (1u << n) - 1u;
+  uint8_t cur[12];
+  auto dfs = [&](auto& self, int r, uint32_t col, uint32_t dl, uint32_t dr) -> void {
+    uint32_t av = all & ~(col | dl | dr);
+    if (r == n - 2) {
+      uint32_t rem2 = all ^ col, fin = rem2 & ~((dl >> 1) | (dr << 1));
+      if ((rem2 & (rem2 << 1)) || !fin) return;
+      if (fin != rem2) av &= rem2 ^ fin;
+      while (av) {
+        uint32_t b = av & -av; av ^= b;
+        cur[r] = __builtin_ctz(b); cur[r + 1] = __builtin_ctz(rem2 ^ b);
+        auto& a = res.emplace_back(n);
+        auto& m = res.emplace_back(n);
+        for (int i = 0; i < n; ++i) { a[i] = {i, cur[i]}; m[i] = {i, n - 1 - cur[i]}; }
+      }
+      return;
+    }
+    while (av) {
+      uint32_t b = av & -av; av ^= b;
+      cur[r] = __builtin_ctz(b);
+      self(self, r + 1, col | b, (dl | b) >> 1, (dr | b) << 1);
+    }
+  };
+  int half = n >> 1;
+  for (int c0 = 0; c0 < half; ++c0) {
+    uint32_t b0 = 1u << c0; cur[0] = c0;
+    dfs(dfs, 1, b0, b0 >> 1, b0 << 1);
+  }
+  if (n & 1) {
+    uint32_t b0 = 1u << half; cur[0] = half;
+    for (uint32_t a1 = ((1u << half) - 1u) & ~(b0 | (b0 >> 1) | (b0 << 1)); a1; ) {
+      uint32_t b1 = a1 & -a1; a1 ^= b1; cur[1] = __builtin_ctz(b1);
+      dfs(dfs, 2, b0 | b1, ((b0 >> 1) | b1) >> 1, ((b0 << 1) | b1) << 1);
+    }
+  }
+  return res;
+}
+
+struct SingleWallSolver {
   int n, target = 0, plainSuffix = 0;
   bool rev = false, tr = false;
-  uint16_t freeM[16]{}, queens[16]{}, seg[16][16]{};
-  uint8_t segCnt[16]{}, rowCap[17]{}, colCap[17]{};
+  uint16_t freeM[12], queens[12], seg[12][2];
+  uint8_t segCnt[12], rowCap[13], colCap[13];
   SolList res;
 
-  WalledRowSearch(int sz, const std::vector<std::string>& grid, bool swapAxes) : n(sz), tr(swapAxes) {
-    for (int r = 0; r < n; ++r)
+  SingleWallSolver(int sz, const std::vector<std::string>& grid, bool swapAxes) : n(sz), tr(swapAxes) {
+    for (int r = 0; r < n; ++r) {
+      freeM[r] = 0; segCnt[r] = 0; seg[r][0] = seg[r][1] = 0;
       for (int c = 0; c < n; ++c) {
         if ((tr ? grid[c][r] : grid[r][c]) == 'W') continue;
         if (c == 0 || !(freeM[r] & (1u << (c - 1)))) ++segCnt[r];
         freeM[r] |= 1u << c;
         seg[r][segCnt[r] - 1] |= 1u << c;
       }
+    }
     uint16_t full = (1u << n) - 1u;
     int pre = 0, suf = 0;
     while (pre < n && freeM[pre] == full) ++pre;
@@ -29,11 +79,12 @@ struct WalledRowSearch {
       for (int i = 0; i < n / 2; ++i) {
         int j = n - 1 - i;
         std::swap(freeM[i], freeM[j]); std::swap(segCnt[i], segCnt[j]);
-        for (int s = 0; s < n; ++s) std::swap(seg[i][s], seg[j][s]);
+        std::swap(seg[i][0], seg[j][0]); std::swap(seg[i][1], seg[j][1]);
       }
     }
     plainSuffix = n;
     while (plainSuffix > 0 && freeM[plainSuffix - 1] == full) --plainSuffix;
+    rowCap[n] = colCap[n] = 0;
     uint16_t below = 0;
     for (int r = n - 1; r >= 0; --r) {
       rowCap[r] = rowCap[r + 1] + segCnt[r];
@@ -43,10 +94,11 @@ struct WalledRowSearch {
   }
 
   inline void emit() {
-    if (res.empty()) res.reserve(2048);
-    std::vector<std::pair<int, int>> board; board.reserve(target);
+    auto& board = res.emplace_back();
+    board.reserve(target);
     if (tr) {
-      uint16_t orig[16]{};
+      uint16_t orig[12];
+      for (int r = 0; r < n; ++r) orig[r] = 0;
       for (int r = 0; r < n; ++r) {
         int y = rev ? n - 1 - r : r;
         for (uint32_t b = queens[r]; b; b &= b - 1) orig[__builtin_ctz(b)] |= 1u << y;
@@ -59,7 +111,6 @@ struct WalledRowSearch {
         for (uint32_t b = queens[idx]; b; b &= b - 1) board.emplace_back(r, __builtin_ctz(b));
       }
     }
-    res.push_back(std::move(board));
   }
 
   void plainRows(int r, uint32_t cols, uint32_t dl, uint32_t dr) {
@@ -107,145 +158,174 @@ struct WalledRowSearch {
   }
 };
 
-struct BS {
-  uint64_t w[3];
-  inline void set(int i) { w[i >> 6] |= 1ULL << (i & 63); }
-  inline void reset(int i) { w[i >> 6] &= ~(1ULL << (i & 63)); }
-  inline bool empty(int nw) const { for (int i = 0; i < nw; ++i) if (w[i]) return false; return true; }
-  inline int popFirst(int nw) {
-    for (int i = 0; i < nw; ++i) if (w[i]) { int b = __builtin_ctzll(w[i]); w[i] &= w[i] - 1; return (i << 6) | b; }
-    return -1;
-  }
-  inline void andWith(const BS& o, int nw) { for (int i = 0; i < nw; ++i) w[i] &= o.w[i]; }
-  inline void andNot(const BS& o, int nw) { for (int i = 0; i < nw; ++i) w[i] &= ~o.w[i]; }
-};
+template <int NW>
+struct SwarSegSolver {
+  static constexpr int kBits = NW * 64;
+  int target;
+  uint64_t loMask[NW], sepMask[NW], initW[NW];
+  uint64_t segOfSep[kBits];
+  uint8_t cellKey[kBits];
+  uint64_t atk[kBits][NW];
+  uint8_t chosen[72];
+  SolList res;
 
-struct CompSolver {
-  int m, nw, bestSz = 0;
-  BS adj[144], cur{};
-  std::vector<uint8_t> flat;
-  inline void record(int sz, bool collect) {
-    if (!collect) { if (sz > bestSz) bestSz = sz; return; }
-    if (sz == bestSz) for (BS t = cur; !t.empty(nw); ) flat.push_back(static_cast<uint8_t>(t.popFirst(nw)));
+  struct State { uint64_t w[NW]; };
+
+  inline void emit() {
+    uint8_t keys[72];
+    for (int i = 0; i < target; ++i) {
+      uint8_t k = cellKey[chosen[i]];
+      int j = i - 1;
+      while (j >= 0 && keys[j] > k) { keys[j + 1] = keys[j]; --j; }
+      keys[j + 1] = k;
+    }
+    auto& board = res.emplace_back();
+    board.reserve(target);
+    for (int i = 0; i < target; ++i) board.emplace_back(keys[i] >> 4, keys[i] & 15);
   }
-  void expand(BS P, int curSz, bool collect) {
-    int target = collect ? bestSz : bestSz + 1;
-    if (P.empty(nw)) { record(curSz, collect); return; }
-    BS one = P; int first = one.popFirst(nw);
-    if (one.empty(nw)) { if (curSz + 1 >= target) { cur.set(first); record(curSz + 1, collect); cur.reset(first); } return; }
-    uint8_t ord[144], bnd[144]; int cnt = 0, col = 0, need = target - curSz;
-    for (BS rem = P; !rem.empty(nw); ) {
-      ++col;
-      for (BS q = rem; !q.empty(nw); ) {
-        int v = q.popFirst(nw); rem.reset(v);
-        if (col >= need) { ord[cnt] = v; bnd[cnt++] = col; }
-        q.andWith(adj[v], nw);
+
+  void dfs(State st, int need, int depth) {
+    for (;;) {
+      if (need == 0) { emit(); return; }
+      uint64_t am[NW];
+      int alive = 0;
+      for (int i = 0; i < NW; ++i) {
+        am[i] = ((st.w[i] | sepMask[i]) - loMask[i]) & sepMask[i];
+        alive += __builtin_popcountll(am[i]);
       }
-    }
-    for (int i = cnt - 1; i >= 0 && curSz + bnd[i] >= (collect ? bestSz : bestSz + 1); --i) {
-      int v = ord[i]; P.reset(v); BS nextP = P; nextP.andNot(adj[v], nw);
-      cur.set(v); expand(nextP, curSz + 1, collect); cur.reset(v);
-    }
-  }
-  void solve() {
-    BS allP{}; for (int i = 0; i < m; ++i) allP.set(i);
-    for (int s = 0; s < m && s < 8; ++s) {
-      BS g = allP; int sz = 1; g.reset(s); g.andNot(adj[s], nw);
-      for (; !g.empty(nw); ++sz) g.andNot(adj[g.popFirst(nw)], nw);
-      if (sz > bestSz) bestSz = sz;
-    }
-    expand(allP, 0, false);
-    expand(allP, 0, true);
-  }
-};
+      if (alive < need) return;
 
-SolList solveDenseBBMC(int n, const std::vector<std::string>& grid) {
-  std::vector<std::pair<int, int>> cells; int16_t id[144];
-  for (int r = 0; r < n; ++r)
-    for (int c = 0; c < n; ++c)
-      id[r * n + c] = (grid[r][c] == '.') ? (cells.emplace_back(r, c), int16_t(cells.size()) - 1) : -1;
-  int V = static_cast<int>(cells.size()), gnw = (V + 63) >> 6;
-  BS gAdj[144]; for (int v = 0; v < V; ++v) gAdj[v] = {};
-  auto linkLine = [&](int r, int c, int dr, int dc) {
-    uint8_t run[16]; int len = 0;
-    auto flush = [&]() {
-      for (int i = 0; i < len; ++i) for (int j = i + 1; j < len; ++j) { gAdj[run[i]].set(run[j]); gAdj[run[j]].set(run[i]); }
-      len = 0;
-    };
-    for (; r >= 0 && r < n && c >= 0 && c < n; r += dr, c += dc) if (id[r * n + c] >= 0) run[len++] = id[r * n + c]; else flush();
-    flush();
-  };
-  for (int i = 0; i < n; ++i) {
-    linkLine(i, 0, 0, 1); linkLine(0, i, 1, 0); linkLine(i, 0, 1, 1); linkLine(i, 0, -1, 1);
-    if (i > 0) { linkLine(0, i, 1, 1); linkLine(n - 1, i, -1, 1); }
-  }
-  uint8_t deg[144], loc[144];
-  for (int v = 0; v < V; ++v) { int d = 0; for (int w = 0; w < gnw; ++w) d += __builtin_popcountll(gAdj[v].w[w]); deg[v] = d; }
-  struct CompOut { int sz; std::vector<uint8_t> verts, flat; };
-  std::vector<CompOut> comps; size_t total = 1; int totalQ = 0;
-  BS unvis{}; for (int v = 0; v < V; ++v) unvis.set(v);
-  while (!unvis.empty(gnw)) {
-    std::vector<uint8_t> comp = {static_cast<uint8_t>(unvis.popFirst(gnw))};
-    for (size_t qi = 0; qi < comp.size(); ++qi) {
-      BS nb = gAdj[comp[qi]]; nb.andWith(unvis, gnw);
-      while (!nb.empty(gnw)) { int u = nb.popFirst(gnw); unvis.reset(u); comp.push_back(u); }
-    }
-    int m = static_cast<int>(comp.size());
-    for (int i = 1; i < m; ++i) {
-      uint8_t x = comp[i]; int j = i - 1;
-      while (j >= 0 && deg[comp[j]] > deg[x]) { comp[j + 1] = comp[j]; --j; }
-      comp[j + 1] = x;
-    }
-    for (int i = 0; i < m; ++i) loc[comp[i]] = i;
-    CompSolver cs; cs.m = m; cs.nw = (m + 63) >> 6;
-    for (int i = 0; i < m; ++i) { cs.adj[i] = {}; for (BS nb = gAdj[comp[i]]; !nb.empty(gnw); ) cs.adj[i].set(loc[nb.popFirst(gnw)]); }
-    cs.solve();
-    total *= (cs.bestSz ? cs.flat.size() / cs.bestSz : 1); totalQ += cs.bestSz;
-    comps.push_back({cs.bestSz, std::move(comp), std::move(cs.flat)});
-  }
-  SolList res; res.reserve(total);
-  std::vector<std::pair<int, int>> buf; buf.reserve(totalQ);
-  auto combine = [&](auto& self, size_t idx) -> void {
-    if (idx == comps.size()) { res.push_back(buf); return; }
-    const auto& co = comps[idx]; size_t base = buf.size();
-    for (size_t off = 0; off < co.flat.size(); off += co.sz) {
-      for (int i = 0; i < co.sz; ++i) buf.push_back(cells[co.verts[co.flat[off + i]]]);
-      self(self, idx + 1); buf.resize(base);
-    }
-  };
-  combine(combine, 0);
-  return res;
-}
+      int bestW = 0, bestPop = 64;
+      uint64_t bestM = 0, bestSegM = 0;
+      for (int i = 0; i < NW && bestPop > 1; ++i) {
+        int base = i << 6;
+        for (uint64_t t = am[i]; t; ) {
+          uint64_t sb = t & -t; t ^= sb;
+          uint64_t sm = segOfSep[base | __builtin_ctzll(sb)];
+          uint64_t m = st.w[i] & sm;
+          int p = __builtin_popcountll(m);
+          if (p < bestPop) {
+            bestPop = p; bestW = i; bestM = m; bestSegM = sm;
+            if (p == 1) break;
+          }
+        }
+      }
 
-SolList solveNoWalls(int n) {
-  SolList res; uint32_t all = (1u << n) - 1u; uint8_t cur[16];
-  auto dfs = [&](auto& self, int r, uint32_t col, uint32_t dl, uint32_t dr) -> void {
-    uint32_t av = all & ~(col | dl | dr);
-    if (r == n - 2) {
-      uint32_t rem2 = all ^ col, fin = rem2 & ~((dl >> 1) | (dr << 1));
-      if ((rem2 & (rem2 << 1)) || !fin) return;
-      if (fin != rem2) av &= rem2 ^ fin;
-      while (av) {
-        uint32_t b = av & -av; av ^= b; cur[r] = __builtin_ctz(b); cur[r + 1] = __builtin_ctz(rem2 ^ b);
-        if (res.empty() && n <= 12) res.reserve(14200);
-        std::vector<std::pair<int, int>> a(n), m(n);
-        for (int i = 0; i < n; ++i) { a[i] = {i, cur[i]}; m[i] = {i, n - 1 - cur[i]}; }
-        res.push_back(std::move(a)); res.push_back(std::move(m));
+      if (bestPop == 1 && alive == need) {
+        int pid = (bestW << 6) | __builtin_ctzll(bestM);
+        chosen[depth++] = static_cast<uint8_t>(pid);
+        for (int i = 0; i < NW; ++i) st.w[i] &= ~atk[pid][i];
+        --need;
+        continue;
+      }
+
+      int base = bestW << 6;
+      while (bestM) {
+        uint64_t b = bestM & -bestM; bestM ^= b;
+        int pid = base | __builtin_ctzll(b);
+        chosen[depth] = static_cast<uint8_t>(pid);
+        State ns = st;
+        for (int i = 0; i < NW; ++i) ns.w[i] &= ~atk[pid][i];
+        dfs(ns, need - 1, depth + 1);
+      }
+      if (alive > need) {
+        st.w[bestW] &= ~bestSegM;
+        continue;
       }
       return;
     }
-    while (av) { uint32_t b = av & -av; av ^= b; cur[r] = __builtin_ctz(b); self(self, r + 1, col | b, (dl | b) >> 1, (dr | b) << 1); }
-  };
-  int half = n >> 1;
-  for (int c0 = 0; c0 < half; ++c0) { uint32_t b0 = 1u << c0; cur[0] = c0; dfs(dfs, 1, b0, b0 >> 1, b0 << 1); }
-  if (n & 1) {
-    uint32_t b0 = 1u << half; cur[0] = half;
-    for (uint32_t a1 = ((1u << half) - 1u) & ~(b0 | (b0 >> 1) | (b0 << 1)); a1; ) {
-      uint32_t b1 = a1 & -a1; a1 ^= b1; cur[1] = __builtin_ctz(b1);
-      dfs(dfs, 2, b0 | b1, ((b0 >> 1) | b1) >> 1, ((b0 << 1) | b1) << 1);
-    }
   }
-  return res;
+};
+
+struct LayoutInfo {
+  int n, hCnt = 0, vCnt = 0, numP = 0, numS = 0, nw = 0, hi = 0;
+  bool useCol;
+  int16_t cellPid[144];
+  uint8_t segWord[72], segLo[72], segLen[72];
+
+  LayoutInfo(int sz, const std::vector<std::string>& grid) : n(sz) {
+    int8_t hId[144], vId[144];
+    for (int r = 0; r < n; ++r)
+      for (int c = 0; c < n; ++c) {
+        int idx = r * n + c;
+        if (grid[r][c] == 'W') { hId[idx] = vId[idx] = -1; continue; }
+        hId[idx] = (c == 0 || grid[r][c - 1] == 'W') ? static_cast<int8_t>(hCnt++) : hId[idx - 1];
+        vId[idx] = (r == 0 || grid[r - 1][c] == 'W') ? static_cast<int8_t>(vCnt++) : vId[idx - n];
+      }
+    useCol = vCnt < hCnt;
+    numP = useCol ? vCnt : hCnt;
+    numS = useCol ? hCnt : vCnt;
+    uint8_t pSec[72][12], pCells[72][12];
+    for (int s = 0; s < numP; ++s) segLen[s] = 0;
+    for (int r = 0; r < n; ++r)
+      for (int c = 0; c < n; ++c) {
+        int idx = r * n + c;
+        if (hId[idx] < 0) { cellPid[idx] = -1; continue; }
+        int ps = useCol ? vId[idx] : hId[idx];
+        int ss = useCol ? hId[idx] : vId[idx];
+        pSec[ps][segLen[ps]] = static_cast<uint8_t>(ss);
+        pCells[ps][segLen[ps]++] = static_cast<uint8_t>(idx);
+      }
+    int curW = 0, curB = 0;
+    for (int s = 0; s < numP; ++s) {
+      int len = segLen[s];
+      if (curB + len + 1 > 64) { ++curW; curB = 0; }
+      segWord[s] = static_cast<uint8_t>(curW);
+      segLo[s] = static_cast<uint8_t>(curB);
+      for (int i = 0; i < len; ++i) cellPid[pCells[s][i]] = static_cast<int16_t>((curW << 6) | (curB++));
+      ++curB;  // 1-bit separator for SWAR alive count
+    }
+    nw = curW + 1;
+    int8_t matchS[72]; uint8_t vis[72];
+    for (int i = 0; i < numS; ++i) { matchS[i] = -1; vis[i] = 0; }
+    uint8_t stamp = 0;
+    auto aug = [&](auto& self, int p) -> bool {
+      for (int i = 0; i < segLen[p]; ++i) {
+        int s = pSec[p][i];
+        if (vis[s] == stamp) continue;
+        vis[s] = stamp;
+        if (matchS[s] < 0 || self(self, matchS[s])) { matchS[s] = static_cast<int8_t>(p); return true; }
+      }
+      return false;
+    };
+    for (int p = 0; p < numP; ++p) { ++stamp; if (aug(aug, p)) ++hi; }
+  }
+};
+
+template <int NW>
+SolList runPacked(const LayoutInfo& L, const std::vector<std::string>& grid) {
+  SwarSegSolver<NW> s;
+  for (int i = 0; i < NW; ++i) s.loMask[i] = s.sepMask[i] = s.initW[i] = 0;
+  for (int p = 0; p < L.numP; ++p) {
+    int w = L.segWord[p], lo = L.segLo[p], len = L.segLen[p];
+    uint64_t sm = ((1ULL << len) - 1ULL) << lo;
+    s.loMask[w] |= 1ULL << lo;
+    s.sepMask[w] |= 1ULL << (lo + len);
+    s.initW[w] |= sm;
+    s.segOfSep[(w << 6) | (lo + len)] = sm;
+  }
+  static constexpr int dr[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+  static constexpr int dc[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+  const int n = L.n;
+  for (int r = 0; r < n; ++r)
+    for (int c = 0; c < n; ++c) {
+      int pid = L.cellPid[r * n + c];
+      if (pid < 0) continue;
+      s.cellKey[pid] = static_cast<uint8_t>((r << 4) | c);
+      for (int i = 0; i < NW; ++i) s.atk[pid][i] = 0;
+      s.atk[pid][pid >> 6] |= 1ULL << (pid & 63);
+      for (int d = 0; d < 8; ++d) {
+        for (int nr = r + dr[d], nc = c + dc[d]; nr >= 0 && nr < n && nc >= 0 && nc < n; nr += dr[d], nc += dc[d]) {
+          if (grid[nr][nc] == 'W') break;
+          int np = L.cellPid[nr * n + nc];
+          s.atk[pid][np >> 6] |= 1ULL << (np & 63);
+        }
+      }
+    }
+  typename SwarSegSolver<NW>::State st;
+  for (int i = 0; i < NW; ++i) st.w[i] = s.initW[i];
+  for (s.target = L.hi; s.target >= 1 && s.res.empty(); --s.target) s.dfs(st, s.target, 0);
+  return std::move(s.res);
 }
 }  // namespace
 
@@ -260,6 +340,9 @@ SolList solveWalled(int n, const std::vector<std::string>& grid) {
     }
   if (walls == n * n) return {{}};
   if (walls == 0 && n >= 4) return solveNoWalls(n);
-  if (walls * 10 <= n * n) return WalledRowSearch(n, grid, colSegs < rowSegs).run();
-  return solveDenseBBMC(n, grid);
+  if (walls == 1 && n >= 4) return SingleWallSolver(n, grid, colSegs < rowSegs).run();
+  LayoutInfo L(n, grid);
+  if (L.nw == 1) return runPacked<1>(L, grid);
+  if (L.nw == 2) return runPacked<2>(L, grid);
+  return runPacked<3>(L, grid);
 }
