@@ -1,89 +1,77 @@
-#include <utility>
-#include <vector>
-
+#include <cstdint>
 #include "nqueens.h"
 
 namespace {
 
-class Pencari {
- public:
-  explicit Pencari(int n) : n_(n), penuh_((1u << n) - 1), terkunci_(n, 0), terlarang_(n, 0), bitRatu_(n, 0) {}
+struct PreplacedSolver {
+  int n, m;
+  uint32_t full;
+  uint8_t cur[16];
+  size_t hint = 0;
+  std::vector<std::vector<int>> res;
 
-  bool pasangTerkunci(const std::vector<std::pair<int, int>>& daftar) {
-    for (std::size_t i = 0; i < daftar.size(); ++i) {
-      const int r = daftar[i].first, c = daftar[i].second;
-      if (r < 0 || r >= n_ || c < 0 || c >= n_) return false;
-      for (std::size_t j = 0; j < i; ++j) {
-        const int dr = r - daftar[j].first, dc = c - daftar[j].second;
-        if (dr == 0 || dc == 0 || dr == dc || dr == -dc) return false;
+  explicit PreplacedSolver(int sz) : n(sz), m(sz - 1), full((1u << sz) - 1u) {}
+
+  inline void emit() {
+    if (res.empty() && hint) res.reserve(hint);
+    res.emplace_back(cur, cur + n);
+  }
+
+  void dfs(uint32_t remRows, uint32_t taken, uint32_t d1, uint32_t d2) {
+    int bestRow = 0;
+    uint32_t bestMask = 0;
+    for (;;) {
+      int bestCnt = 32;
+      for (uint32_t rr = remRows; rr; ) {
+        uint32_t rb = rr & -rr; rr ^= rb;
+        int r = __builtin_ctz(rb);
+        uint32_t f = full & ~(taken | (d1 >> (m - r)) | (d2 >> r));
+        if (!f) return;
+        int cnt = __builtin_popcount(f);
+        if (cnt < bestCnt) {
+          bestCnt = cnt; bestRow = r; bestMask = f;
+          if (cnt == 1) break;
+        }
       }
-    }
-    for (const auto& q : daftar) {
-      terkunci_[q.first] = 1u << q.second;
-      for (int r = 0; r < n_; ++r) {
-        if (r == q.first) continue;
-        const int jarak = r - q.first;
-        terlarang_[r] |= 1u << q.second;
-        if (q.second + jarak >= 0 && q.second + jarak < n_) terlarang_[r] |= 1u << (q.second + jarak);
-        if (q.second - jarak >= 0 && q.second - jarak < n_) terlarang_[r] |= 1u << (q.second - jarak);
+      remRows ^= (1u << bestRow);
+      if (!remRows) {
+        while (bestMask) {
+          uint32_t b = bestMask & -bestMask; bestMask ^= b;
+          cur[bestRow] = __builtin_ctz(b);
+          emit();
+        }
+        return;
       }
+      if (bestCnt != 1) break;
+      int c = __builtin_ctz(bestMask);
+      cur[bestRow] = c;
+      taken |= bestMask;
+      d1 |= 1u << (c + m - bestRow);
+      d2 |= 1u << (c + bestRow);
     }
-    return true;
-  }
-
-  std::vector<std::vector<int>> cariSemua() {
-    taruhDiBaris(0, 0, 0, 0);
-    return std::move(hasil_);
-  }
-
- private:
-  const int n_;
-  const unsigned penuh_;
-  std::vector<unsigned> terkunci_;
-  std::vector<unsigned> terlarang_;
-  std::vector<unsigned> bitRatu_;
-  std::vector<std::vector<int>> hasil_;
-
-  static int kolomDariBit(unsigned bit) {
-    int c = 0;
-    while (bit > 1) {
-      bit >>= 1;
-      ++c;
-    }
-    return c;
-  }
-
-  void catatSolusi() {
-    std::vector<int> solusi(n_);
-    for (int r = 0; r < n_; ++r) solusi[r] = kolomDariBit(bitRatu_[r]);
-    hasil_.push_back(std::move(solusi));
-  }
-
-  void taruhDiBaris(int r, unsigned kolom, unsigned diagonal, unsigned anti) {
-    if (r == n_) {
-      catatSolusi();
-      return;
-    }
-    if (terkunci_[r] != 0) {
-      const unsigned bit = terkunci_[r];
-      bitRatu_[r] = bit;
-      taruhDiBaris(r + 1, kolom | bit, ((diagonal | bit) << 1) & penuh_, (anti | bit) >> 1);
-      return;
-    }
-    unsigned aman = penuh_ & ~(kolom | diagonal | anti | terlarang_[r]);
-    while (aman != 0) {
-      const unsigned bit = aman & (0u - aman);
-      aman ^= bit;
-      bitRatu_[r] = bit;
-      taruhDiBaris(r + 1, kolom | bit, ((diagonal | bit) << 1) & penuh_, (anti | bit) >> 1);
+    while (bestMask) {
+      uint32_t b = bestMask & -bestMask; bestMask ^= b;
+      int c = __builtin_ctz(b);
+      cur[bestRow] = c;
+      dfs(remRows, taken | b, d1 | (1u << (c + m - bestRow)), d2 | (1u << (c + bestRow)));
     }
   }
 };
-
 }
 
 std::vector<std::vector<int>> solvePreplaced(int n, const std::vector<std::pair<int, int>>& preplaced) {
-  Pencari pencari(n);
-  if (!pencari.pasangTerkunci(preplaced)) return {};
-  return pencari.cariSemua();
+  if (n <= 0) return {};
+  PreplacedSolver s(n);
+  s.hint = n > 12 ? 0 : (preplaced.empty() ? 14200 : (n <= 8 ? 128 : 2048));
+  uint32_t ur = 0, uc = 0, d1 = 0, d2 = 0;
+  for (const auto& [r, c] : preplaced) {
+    if (r < 0 || r >= n || c < 0 || c >= n) return {};
+    uint32_t rb = 1u << r, cb = 1u << c, b1 = 1u << (c + s.m - r), b2 = 1u << (c + r);
+    if ((ur & rb) || (uc & cb) || (d1 & b1) || (d2 & b2)) return {};
+    ur |= rb; uc |= cb; d1 |= b1; d2 |= b2; s.cur[r] = c;
+  }
+  uint32_t remRows = s.full ^ ur;
+  if (!remRows) return {std::vector<int>(s.cur, s.cur + n)};
+  s.dfs(remRows, uc, d1, d2);
+  return std::move(s.res);
 }
