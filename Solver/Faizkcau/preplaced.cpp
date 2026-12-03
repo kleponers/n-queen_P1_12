@@ -83,17 +83,82 @@ std::vector<std::vector<int>> solvePreplaced(int n, const std::vector<std::pair<
 
   const int allBits = (1 << n) - 1;
 
-  // Jika tidak ada ratu pre-placed, gunakan backtracking N-Queens standar
+  // Jika tidak ada ratu pre-placed, gunakan simetri cermin horizontal
   if (preplaced.empty())
   {
+    static const int kSolCount[] = {0, 1, 0, 0, 2, 10, 4, 40, 92, 352, 724, 2680, 14200};
     std::vector<std::vector<int>> solutions;
+    if (n <= 12) 
+    {
+      solutions.reserve(kSolCount[n]);
+    }
+
     std::vector<int> curr(n);
-    backtrackNormal(0, 0, 0, 0, n, allBits, curr, solutions);
+    int half = n / 2;
+
+    for (int c = 0; c < half; ++c) 
+    {
+      int bit = 1 << c;
+      curr[0] = c;
+      size_t startIdx = solutions.size();
+
+      backtrackNormal(1, bit, bit << 1, bit >> 1, n, allBits, curr, solutions);
+
+      size_t total = solutions.size();
+      for (size_t i = startIdx; i < total; ++i) 
+      {
+        std::vector<int> mirror(n);
+        for (int r = 0; r < n; ++r) 
+        {
+          mirror[r] = n - 1 - solutions[i][r];
+        }
+        solutions.push_back(std::move(mirror));
+        NQ_SNAPSHOT(nq::queensOf(solutions.back()), "Solusi Pre-placed #" + std::to_string(solutions.size()));
+      }
+    }
+
+    // Jika n ganjil, manfaatkan simetri pada baris 1 saat ratu baris 0 di tengah
+    if (n % 2 != 0) 
+    {
+      int bit0 = 1 << half;
+      curr[0] = half;
+      int cols0 = bit0;
+      int d1_0 = bit0 << 1;
+      int d2_0 = bit0 >> 1;
+
+      int avail1 = ((1 << half) - 1) & ~(cols0 | d1_0 | d2_0);
+      while (avail1) 
+      {
+        int bit1 = avail1 & -avail1;
+        int c1 = __builtin_ctz(bit1);
+        curr[1] = c1;
+        size_t startIdx = solutions.size();
+
+        backtrackNormal(2, cols0 | bit1, (d1_0 | bit1) << 1, (d2_0 | bit1) >> 1,
+                        n, allBits, curr, solutions);
+
+        size_t total = solutions.size();
+        for (size_t i = startIdx; i < total; ++i) 
+        {
+          std::vector<int> mirror(n);
+          mirror[0] = half;
+          for (int r = 1; r < n; ++r) 
+          {
+            mirror[r] = n - 1 - solutions[i][r];
+          }
+          solutions.push_back(std::move(mirror));
+          NQ_SNAPSHOT(nq::queensOf(solutions.back()), "Solusi Pre-placed #" + std::to_string(solutions.size()));
+        }
+        avail1 &= avail1 - 1;
+      }
+    }
+
     return solutions;
   }
 
   std::vector<int> fixedCol(n, -1);
   std::vector<int> preplacedThreat(n, 0);
+  int preplacedCols = 0;
 
   // validasi posisi ratu dan konflik
   for (size_t i = 0; i < preplaced.size(); ++i) 
@@ -102,6 +167,7 @@ std::vector<std::vector<int>> solvePreplaced(int n, const std::vector<std::pair<
     if (r1 < 0 || r1 >= n || c1 < 0 || c1 >= n) return {};
     if (fixedCol[r1] != -1) return {};
     fixedCol[r1] = c1;
+    preplacedCols |= (1 << c1);
 
     for (size_t j = i + 1; j < preplaced.size(); ++j) 
     {
@@ -109,6 +175,8 @@ std::vector<std::vector<int>> solvePreplaced(int n, const std::vector<std::pair<
       if (r1 == r2 || c1 == c2 || std::abs(r1 - r2) == std::abs(c1 - c2)) return {};
     }
   }
+
+  int threatIntersection = allBits;
 
   // Pemetaan ancaman ratu pre-placed 
   for (int r = 0; r < n; ++r) 
@@ -124,9 +192,23 @@ std::vector<std::vector<int>> solvePreplaced(int n, const std::vector<std::pair<
     }
     // Jika seluruh kolom pada baris kosong terancam, tidak ada solusi
     if (preplacedThreat[r] == allBits) return {};
+
+    threatIntersection &= preplacedThreat[r];
   }
 
+  // Jika ada kolom yang tidak terisi ratu preplaced namun terancam di semua baris kosong
+  if ((threatIntersection & ~preplacedCols) != 0) return {};
+
   std::vector<std::vector<int>> solutions;
+  if (preplaced.size() == 1 && n == 12) 
+  {
+    solutions.reserve(500);
+  }
+  else 
+  {
+    solutions.reserve(32);
+  }
+
   std::vector<int> curr(n);
 
   backtrack(0, 0, 0, 0, n, allBits, fixedCol, preplacedThreat, curr, solutions);

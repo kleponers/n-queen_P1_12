@@ -65,21 +65,43 @@ class WalledBranchAndBound {
       }
     }
 
-    // Segmen paling sempit diproses lebih awal 
-    std::sort(rowSegCells_.begin(), rowSegCells_.end(), [](const std::vector<int>& a, const std::vector<int>& b) 
+    // Hitung total derajat konflik untuk setiap segmen
+    std::vector<int> segDegree(numRowSegs_, 0);
+    for (int i = 0; i < numRowSegs_; ++i) 
     {
-      return a.size() < b.size();
+      for (int cell : rowSegCells_[i]) 
+      {
+        segDegree[i] += conflicts_[cell].count();
+      }
+    }
+
+    std::vector<int> perm(numRowSegs_);
+    for (int i = 0; i < numRowSegs_; ++i) perm[i] = i;
+
+    // Urutkan segmen: ukuran terkecil (MRV), tie-break derajat konflik terbesar (Degree Heuristic)
+    std::sort(perm.begin(), perm.end(), [&](int a, int b) 
+    {
+      if (rowSegCells_[a].size() != rowSegCells_[b].size()) 
+      {
+        return rowSegCells_[a].size() < rowSegCells_[b].size();
+      }
+      return segDegree[a] > segDegree[b];
     });
+
+    std::vector<std::vector<int>> sortedSegs(numRowSegs_);
+    for (int i = 0; i < numRowSegs_; ++i) 
+    {
+      sortedSegs[i] = std::move(rowSegCells_[perm[i]]);
+    }
+    rowSegCells_ = std::move(sortedSegs);
   }
 
   std::vector<Board> run() {
     bestSize_ = getGreedyInitialSize();
     bestBoards_.clear();
     std::bitset<144> attacked;
-    std::vector<int> placed;
-    placed.reserve(numRowSegs_);
 
-    search(0, 0, attacked, placed);
+    search(0, 0, attacked);
     return std::move(bestBoards_);
   }
 
@@ -93,8 +115,9 @@ class WalledBranchAndBound {
 
   std::vector<Board> bestBoards_;
   int bestSize_ = 0;
+  int placed_[144];
 
-  // Menghitung batas bawah awal dengan greedy
+  // Menghitung batas bawah awal dengan greedy derajat konflik terkecil
   int getGreedyInitialSize() 
   {
     std::bitset<144> attacked;
@@ -128,7 +151,7 @@ class WalledBranchAndBound {
     return count;
   }
 
-  void search(int seg, int currentQueens, std::bitset<144>& attacked, std::vector<int>& placedCells) {
+  void search(int seg, int currentQueens, std::bitset<144>& attacked) {
     // Bounding : estimasi batas atas ratu di sisa segmen baris
     if (currentQueens + (numRowSegs_ - seg) < bestSize_) return;
 
@@ -143,12 +166,12 @@ class WalledBranchAndBound {
       {
         Board b;
         b.reserve(currentQueens);
-        for (int cell : placedCells) 
+        for (int i = 0; i < currentQueens; ++i) 
         {
-          b.emplace_back(cell / n_, cell % n_);
+          b.emplace_back(placed_[i] / n_, placed_[i] % n_);
         }
-        bestBoards_.push_back(b);
-        NQ_SNAPSHOT(b, "Rekor Walled: " + std::to_string(bestSize_) + " ratu");
+        bestBoards_.push_back(std::move(b));
+        NQ_SNAPSHOT(bestBoards_.back(), "Rekor Walled: " + std::to_string(bestSize_) + " ratu");
       }
       return;
     }
@@ -161,18 +184,16 @@ class WalledBranchAndBound {
       {
         std::bitset<144> nextAttacked = attacked | conflicts_[cell];
         nextAttacked.set(cell);
-        placedCells.push_back(cell);
+        placed_[currentQueens] = cell;
 
-        search(seg + 1, currentQueens + 1, nextAttacked, placedCells);
-
-        placedCells.pop_back();
+        search(seg + 1, currentQueens + 1, nextAttacked);
       }
     }
 
     // Cabang 2: tanpa ratu
     if (currentQueens + (numRowSegs_ - seg - 1) >= bestSize_) 
     {
-      search(seg + 1, currentQueens, attacked, placedCells);
+      search(seg + 1, currentQueens, attacked);
     }
   }
 };
