@@ -68,7 +68,7 @@ struct PreplacedSolver {
     }
   }
 };
-}  // namespace
+}
 
 std::vector<std::vector<int>> solvePreplaced(int n, const std::vector<std::pair<int, int>>& preplaced) {
   if (n < 4 || n > 12) return {};

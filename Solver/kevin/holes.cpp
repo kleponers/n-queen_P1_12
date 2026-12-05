@@ -1,205 +1,237 @@
-#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include "nqueens.h"
 
 namespace {
 
+using Mask = uint32_t;
+using Word = uint64_t;
+using Results = std::vector<std::vector<int>>;
+
+inline Mask revBits(Mask m, int n) {
+  m = ((m & 0x5555u) << 1) | ((m >> 1) & 0x5555u);
+  m = ((m & 0x3333u) << 2) | ((m >> 2) & 0x3333u);
+  m = ((m & 0x0f0fu) << 4) | ((m >> 4) & 0x0f0fu);
+  return (((m & 255u) << 8) | (m >> 8)) >> (16 - n);
+}
+
 template <int N>
-struct HolesSolver {
-  static constexpr int M = N - 1;
-  static constexpr uint32_t kFull = (1u << N) - 1u;
-  static constexpr size_t kCap = N == 4 ? 2 : N == 5 ? 10 : N == 6 ? 4 : N == 7 ? 40
-      : N == 8 ? 92 : N == 9 ? 352 : N == 10 ? 724 : N == 11 ? 2680 : 14200;
+struct Holes4WayMitm {
+  static constexpr int M = N - 1, H = N / 2, B = N - H;
+  static constexpr Mask kBoard = (1u << N) - 1u, kCross = (1u << (2 * M)) - 1u;
+  static constexpr int kB0 = (N == 12) ? 6 : 5, kB1 = kB0, kB2 = (N == 10) ? 4 : 5, kB3 = kB2;
 
-  uint16_t allow[N];
-  uint8_t cur[N];
-  int8_t matchCol[N];
-  std::vector<std::vector<int>> res;
+  struct Strip { Word lo, hi[1 + B / 2 - H / 2]; };
+  struct Group { Strip it[6]; uint8_t sz; };
+  template <int Ht> struct Half {
+    static constexpr int Cap = (Ht == 5) ? 120 : 720;
+    Mask diag[Cap], path[Cap]; uint8_t om[Cap]; int sz;
+  };
 
-  template <bool Rev, bool Mirror>
-  inline void emit() {
-    if (res.empty()) res.reserve(kCap);
-    auto& a = res.emplace_back(N);
-    if constexpr (Rev) {
-      for (int r = 0; r < N; ++r) a[M - r] = cur[r];
-    } else {
-      for (int r = 0; r < N; ++r) a[r] = cur[r];
-    }
-    if constexpr (Mirror) {
-      auto& b = res.emplace_back(N);
-      for (int r = 0; r < N; ++r) b[r] = M - a[r];
-    }
-  }
+  uint8_t oc[N][N], gIdx[1u << N];
+  Group grp[1 + (N == 12 ? 0 : N * (N - 1) / 2) + N * (N - 1) * (N - 2) / 6];
+  Half<H> top; Half<B> bot;
+  Word pl[32], t0[1u << kB0], t1[1u << kB1], t2[1u << kB2], t3[1u << kB3], orb[4096];
 
-  template <int Row, bool Rev, bool Mirror>
-  void visit(uint32_t col, uint32_t dl, uint32_t dr, uint32_t av) {
-    if constexpr (Row + 1 == M) {
-      uint32_t rem = kFull ^ col;
-      if (rem & (rem << 1)) return;
-      uint32_t fin = allow[M] & rem & ~((dl >> 1) | (dr << 1));
-      if (!fin) return;
-      if (fin != rem) av &= rem ^ fin;
-      while (av) {
-        uint32_t q = av & -av; av ^= q;
-        cur[Row] = __builtin_ctz(q);
-        cur[M] = __builtin_ctz(rem ^ q);
-        emit<Rev, Mirror>();
-      }
-    } else if constexpr (Row + 2 == M) {
-      while (av) {
-        uint32_t q = av & -av; av ^= q;
-        uint32_t nc = col | q, ndl = (dl | q) >> 1, ndr = (dr | q) << 1;
-        uint32_t rem = kFull ^ nc;
-        if (rem & (rem << 1)) continue;
-        uint32_t fin = allow[M] & rem & ~((ndl >> 1) | (ndr << 1));
-        if (!fin) continue;
-        uint32_t av1 = allow[Row + 1] & ~(nc | ndl | ndr);
-        if (fin != rem) av1 &= rem ^ fin;
-        if (!av1) continue;
-        cur[Row] = __builtin_ctz(q);
-        while (av1) {
-          uint32_t q1 = av1 & -av1; av1 ^= q1;
-          cur[Row + 1] = __builtin_ctz(q1);
-          cur[M] = __builtin_ctz(rem ^ q1);
-          emit<Rev, Mirror>();
+  void prepStrips() {
+    int gc = 0; Word ray[N];
+    for (int c = 0; c < N; ++c) ray[c] = (1ULL << (2 * c)) | (2ULL << (2 * (M - c)));
+    auto add = [](Group& g, Word atk, Mask cols) {
+      auto& s = g.it[g.sz++]; Word p = Word(cols) << 36; s.lo = atk | p;
+      for (int i = 0; i <= B / 2 - H / 2; ++i) s.hi[i] = (atk << (2 * (N / 4 + i))) | (p << (4 * (N / 4 + i)));
+    };
+    for (int a = 0; a < N; ++a)
+      for (int b = a + 1; b < N; ++b) {
+        Mask ab = (1u << a) | (1u << b);
+        if constexpr (N != 12) {
+          gIdx[ab] = uint8_t(++gc); grp[gc].sz = 0;
+          if (b - a > 1) { add(grp[gc], ray[a] | (ray[b] << 2), a | (b << 4)); add(grp[gc], ray[b] | (ray[a] << 2), b | (a << 4)); }
+        }
+        for (int c = b + 1; c < N; ++c) {
+          gIdx[ab | (1u << c)] = uint8_t(++gc); auto& g = grp[gc]; g.sz = 0;
+          auto tri = [&](int l, int mid, int r) {
+            if (r - l == 2 || std::abs(l - mid) == 1 || std::abs(r - mid) == 1) return;
+            Word cm = ray[mid] << 2;
+            add(g, ray[l] | cm | (ray[r] << 4), l | (mid << 4) | (r << 8));
+            add(g, ray[r] | cm | (ray[l] << 4), r | (mid << 4) | (l << 8));
+          };
+          tri(a, b, c); tri(b, a, c); tri(a, c, b);
         }
       }
-    } else {
-      while (av) {
-        uint32_t q = av & -av; av ^= q;
-        uint32_t nc1 = col | q, dl1 = (dl | q) >> 1, dr1 = (dr | q) << 1;
-        uint32_t av1 = allow[Row + 1] & ~(nc1 | dl1 | dr1);
-        if (!av1) continue;
-        cur[Row] = __builtin_ctz(q);
-        while (av1) {
-          uint32_t q1 = av1 & -av1; av1 ^= q1;
-          uint32_t nc2 = nc1 | q1, dl2 = (dl1 | q1) >> 1, dr2 = (dr1 | q1) << 1;
-          uint32_t av2 = allow[Row + 2] & ~(nc2 | dl2 | dr2);
-          if (av2) {
-            cur[Row + 1] = __builtin_ctz(q1);
-            visit<Row + 2, Rev, Mirror>(nc2, dl2, dr2, av2);
+  }
+
+  template <int Ht>
+  void buildHalf(Mask set, Half<Ht>& out, int sh) {
+    out.sz = 0;
+    Mask sub = (Ht % 2 == 0) ? (set ^ (set & -set)) : set;
+    for (Mask f = sub; f; f &= f - 1u)
+      for (Mask s = f & (f - 1u); s; s &= s - 1u) {
+        Mask a = (f & -f) | (s & -s);
+        if constexpr (Ht == 6) a ^= sub;
+        const auto &ug = grp[gIdx[a]], &lg = grp[gIdx[set ^ a]];
+        constexpr int hiIdx = Ht / 2 - N / 4;
+        for (int j = 0; j < lg.sz; j += 2)
+          for (int i = 0; i < ug.sz; i += 2) {
+            auto comb = [&](int u, int l) {
+              Word wu = ug.it[u].lo, wl = lg.it[l].hi[hiIdx], jo = wu | wl;
+              int k = out.sz; bool ok = (wu & wl) == 0;
+              out.diag[k] = Mask(jo >> (2 * sh)) & kCross; out.path[k] = Mask(jo >> 36);
+              if constexpr (Ht % 2 == 0) {
+                Word rv = lg.it[l ^ 1].lo | ug.it[u ^ 1].hi[hiIdx];
+                out.diag[k + 1] = Mask(rv >> (2 * sh)) & kCross; out.path[k + 1] = Mask(rv >> 36);
+                out.sz += 2 * int(ok);
+              } else out.sz += int(ok);
+            };
+            comb(i, j); comb(i + 1, j); comb(i, j + 1); comb(i + 1, j + 1);
+          }
+      }
+  }
+
+  template <int Bits>
+  static inline void fillTab(Word* tab, const Word* src) {
+    tab[0] = 0;
+    for (int b = 0; b < Bits; ++b) for (int m = 0, sp = 1 << b; m < sp; ++m) tab[sp + m] = tab[m] | src[b];
+  }
+
+  void indexTop(int st, int len) {
+    for (int i = 0; i < 32; ++i) pl[i] = 0;
+    for (int i = 0; i < (len < 32 ? len : 32); ++i) pl[i] = top.diag[st + i];
+    for (int i = 32; i < len; ++i) pl[i - 32] |= Word(top.diag[st + i]) << 32;
+    auto sw = [&](int w, Word m) {
+      for (int b = 0; b < 32; b += 2 * w)
+        for (int k = b; k < b + w; ++k) { Word x = ((pl[k] >> w) ^ pl[k + w]) & m; pl[k] ^= x << w; pl[k + w] ^= x; }
+    };
+    sw(1, 0x5555555555555555ULL); sw(2, 0x3333333333333333ULL); sw(4, 0x0f0f0f0f0f0f0f0fULL);
+    sw(8, 0x00ff00ff00ff00ffULL); sw(16, 0x0000ffff0000ffffULL);
+    fillTab<kB0>(t0, pl); fillTab<kB1>(t1, pl + kB0);
+    fillTab<kB2>(t2, pl + kB0 + kB1); fillTab<kB3>(t3, pl + kB0 + kB1 + kB2);
+  }
+
+  template <int R0, int Ht>
+  inline uint8_t evalOm(Mask p) const {
+    uint8_t m = 15u;
+    for (int r = 0; r < Ht; ++r) { m &= oc[R0 + r][p & 15u]; p >>= 4; }
+    return m;
+  }
+
+  Results run(const uint16_t* al) {
+    for (int r = 0; r < N; ++r)
+      for (int c = 0; c < N; ++c)
+        oc[r][c] = uint8_t(((al[r] >> c) & 1u) | (((al[r] >> (M - c)) & 1u) << 1) |
+                           (((al[M - r] >> c) & 1u) << 2) | (((al[M - r] >> (M - c)) & 1u) << 3));
+    prepStrips();
+    int hitCnt = 0; size_t total = 0;
+    auto nextSet = [](Mask s) -> Mask { Mask b = s & -s, c = s + b; return c | (((c ^ s) >> 2) >> __builtin_ctz(b)); };
+    for (Mask a = (1u << H) - 1u; a < kBoard; a = nextSet(a)) {
+      Mask b = kBoard ^ a, m = revBits(a, N);
+      if (m < a) continue;
+      Mask imgs = (a == m ? 1u : 3u);
+      if constexpr (N % 2 == 0) {
+        if (b < a || (kBoard ^ m) < a) continue;
+        if (b != m) imgs |= (a == m ? 4u : 12u);
+      }
+      Mask cImg[N]{}, uImg = imgs;
+      if constexpr (N % 2 != 0) {
+        uImg = 0;
+        for (Mask cc = b; cc; cc &= cc - 1u) {
+          Mask q = cc & -cc, lo = b ^ q, rlo = revBits(lo, N);
+          int c = __builtin_ctz(q), rc = M - c; Mask k = (a << 4) | c;
+          if (k <= ((m << 4) | rc) && a < lo && k <= ((rlo << 4) | rc)) {
+            cImg[c] = (c != rc) ? 15u : ((a == m ? 1u : 3u) | (lo == m ? 0u : (a == m ? 4u : 12u)));
+            uImg |= cImg[c];
+          }
+        }
+        if (!uImg) continue;
+      }
+      buildHalf<H>(a, top, H);
+      int tw = 0; uint8_t act = 0;
+      for (int i = 0; i < top.sz; ++i) {
+        uint8_t om = evalOm<0, H>(top.path[i]) & uint8_t(uImg);
+        if (!om) continue;
+        top.diag[tw] = top.diag[i]; top.path[tw] = top.path[i]; top.om[tw++] = om; act |= om;
+      }
+      if (!(top.sz = tw)) continue;
+      buildHalf<B>(b, bot, 0);
+      int bw = 0;
+      for (int j = 0; j < bot.sz; ++j) {
+        uint8_t om = evalOm<H, B>(bot.path[j]) & uint8_t((N % 2 != 0) ? cImg[bot.path[j] & 15u] : act) & act;
+        if (!om) continue;
+        bot.diag[bw] = bot.diag[j]; bot.path[bw] = bot.path[j]; bot.om[bw++] = om;
+      }
+      if (!(bot.sz = bw)) continue;
+      for (int st = 0; st < top.sz; st += 64) {
+        int len = top.sz - st < 64 ? top.sz - st : 64;
+        Word vld = ~0ULL >> (64 - len);
+        bool direct = (len <= 10 || bot.sz <= 6);
+        if (!direct) indexTop(st, len);
+        for (int j = 0; j < bot.sz; ++j) {
+          uint8_t bom = bot.om[j]; Word pre = Word(bot.path[j]) << (4 * H); Mask ry = bot.diag[j];
+          auto rec = [&](int ti) {
+            if (Mask om = top.om[ti] & bom) { orb[hitCnt++] = pre | top.path[ti] | (Word(om) << (4 * N)); total += __builtin_popcount(om); }
+          };
+          if (direct) { for (int i = st; i < st + len; ++i) if (!(top.diag[i] & ry)) rec(i); }
+          else {
+            Word ok = vld & ~(t0[ry & ((1u << kB0) - 1u)] | t1[(ry >> kB0) & ((1u << kB1) - 1u)] |
+                              t2[(ry >> (kB0 + kB1)) & ((1u << kB2) - 1u)] | t3[ry >> (kB0 + kB1 + kB2)]);
+            while (ok) { int i = __builtin_ctzll(ok); ok &= ok - 1ULL; rec(st + i); }
           }
         }
       }
     }
-  }
-
-  bool augment(int r, uint32_t& vis) {
-    for (uint32_t fm = allow[r] & ~vis; fm; ) {
-      uint32_t b = fm & -fm; fm ^= b; vis |= b;
-      int c = __builtin_ctz(b);
-      if (matchCol[c] < 0 || augment(matchCol[c], vis)) { matchCol[c] = static_cast<int8_t>(r); return true; }
+    Results res; res.reserve(total);
+    int b0[N], b1[N], b2[N], b3[N];
+    for (int i = 0; i < hitCnt; ++i) {
+      Word p = orb[i]; Mask im = Mask(p >> (4 * N));
+      for (int r = 0; r < N; ++r) { int c = int(p & 15u); p >>= 4; b0[r] = c; b1[r] = M - c; b2[M - r] = c; b3[M - r] = M - c; }
+      if (im & 1u) res.emplace_back(b0, b0 + N); if (im & 2u) res.emplace_back(b1, b1 + N);
+      if (im & 4u) res.emplace_back(b2, b2 + N); if (im & 8u) res.emplace_back(b3, b3 + N);
     }
-    return false;
-  }
-
-  bool hasMatching() {
-    for (int c = 0; c < N; ++c) matchCol[c] = -1;
-    for (int r = 0; r < N; ++r) { uint32_t vis = 0; if (!augment(r, vis)) return false; }
-    return true;
-  }
-
-  void dfsMRV(uint32_t remRows, uint32_t taken, uint32_t d1, uint32_t d2) {
-    int bestRow = 0; uint32_t bestMask = 0;
-    for (;;) {
-      int bestCnt = 32;
-      for (uint32_t rr = remRows; rr; ) {
-        uint32_t rb = rr & -rr; rr ^= rb; int r = __builtin_ctz(rb);
-        uint32_t f = allow[r] & ~(taken | (d1 >> (M - r)) | (d2 >> r));
-        if (!f) return;
-        int cnt = __builtin_popcount(f);
-        if (cnt < bestCnt) { bestCnt = cnt; bestRow = r; bestMask = f; if (cnt == 1) break; }
-      }
-      remRows ^= (1u << bestRow);
-      if (!remRows) {
-        while (bestMask) {
-          uint32_t b = bestMask & -bestMask; bestMask ^= b;
-          cur[bestRow] = __builtin_ctz(b);
-          emit<false, false>();
-        }
-        return;
-      }
-      if (bestCnt != 1) break;
-      int c = __builtin_ctz(bestMask); cur[bestRow] = c;
-      taken |= bestMask; d1 |= 1u << (c + M - bestRow); d2 |= 1u << (c + bestRow);
-    }
-    while (bestMask) {
-      uint32_t b = bestMask & -bestMask; bestMask ^= b; int c = __builtin_ctz(b);
-      cur[bestRow] = c;
-      dfsMRV(remRows, taken | b, d1 | (1u << (c + M - bestRow)), d2 | (1u << (c + bestRow)));
-    }
-  }
-
-  static inline uint32_t revBits(uint32_t x) {
-    uint32_t y = 0;
-    for (int i = 0; i < N; ++i) if (x & (1u << i)) y |= 1u << (M - i);
-    return y;
-  }
-
-  std::vector<std::vector<int>> run(const std::vector<std::string>& grid) {
-    int holes = 0, minPop = N;
-    uint32_t colUnion = 0;
-    bool mirrorSym = true;
-    for (int r = 0; r < N; ++r) {
-      uint32_t rm = 0;
-      for (int c = 0; c < N; ++c) if (grid[r][c] != 'H') rm |= 1u << c; else ++holes;
-      if (!rm) return {};
-      allow[r] = static_cast<uint16_t>(rm);
-      colUnion |= rm;
-      int p = __builtin_popcount(rm);
-      if (p < minPop) minPop = p;
-      if (mirrorSym && revBits(rm) != rm) mirrorSym = false;
-    }
-    if (colUnion != kFull) return {};
-    if (minPop <= 3 || holes * 5 >= N * N) {
-      if (hasMatching()) dfsMRV(kFull, 0, 0, 0);
-      return std::move(res);
-    }
-    int front = __builtin_popcount(allow[0]) * __builtin_popcount(allow[1]);
-    int back = __builtin_popcount(allow[M]) * __builtin_popcount(allow[M - 1]);
-    bool rev = back < front;
-    if (rev) std::reverse(allow, allow + N);
-    if (mirrorSym) {
-      uint32_t half = (1u << (N >> 1)) - 1u;
-      uint32_t av0 = allow[0] & half;
-      if (rev) {
-        if (av0) visit<0, true, true>(0, 0, 0, av0);
-        if constexpr (N & 1) {
-          uint32_t mid = 1u << (N >> 1);
-          if (allow[0] & mid) {
-            cur[0] = N >> 1;
-            uint32_t av1 = allow[1] & half & ~(mid >> 1);
-            if (av1) visit<1, true, true>(mid, mid >> 1, mid << 1, av1);
-          }
-        }
-      } else {
-        if (av0) visit<0, false, true>(0, 0, 0, av0);
-        if constexpr (N & 1) {
-          uint32_t mid = 1u << (N >> 1);
-          if (allow[0] & mid) {
-            cur[0] = N >> 1;
-            uint32_t av1 = allow[1] & half & ~(mid >> 1);
-            if (av1) visit<1, false, true>(mid, mid >> 1, mid << 1, av1);
-          }
-        }
-      }
-    } else {
-      if (rev) visit<0, true, false>(0, 0, 0, allow[0]);
-      else visit<0, false, false>(0, 0, 0, allow[0]);
-    }
-    return std::move(res);
+    return res;
   }
 };
-}  // namespace
 
-std::vector<std::vector<int>> solveHoles(int n, const std::vector<std::string>& grid) {
-  if (n <= 0 || static_cast<int>(grid.size()) < n) return {};
+Results solveMRV(int n, const uint16_t* al) {
+  int m = n - 1; uint8_t cur[12]; Results res;
+  auto dfs = [&](auto& self, Mask rem, Mask tk, Mask d1, Mask d2) -> void {
+    int bR = 0; Mask bM = 0;
+    for (;;) {
+      int bK = 32;
+      for (Mask rr = rem; rr; ) {
+        Mask rb = rr & -rr; rr ^= rb; int r = __builtin_ctz(rb);
+        Mask f = al[r] & ~(tk | (d1 >> (m - r)) | (d2 >> r));
+        if (!f) return;
+        int k = __builtin_popcount(f);
+        if (k < bK) { bK = k; bR = r; bM = f; if (k == 1) break; }
+      }
+      rem ^= (1u << bR);
+      if (!rem) { while (bM) { Mask b = bM & -bM; bM ^= b; cur[bR] = __builtin_ctz(b); res.emplace_back(cur, cur + n); } return; }
+      if (bK != 1) break;
+      int c = __builtin_ctz(bM); cur[bR] = c; tk |= bM; d1 |= 1u << (c + m - bR); d2 |= 1u << (c + bR);
+    }
+    while (bM) { Mask b = bM & -bM; bM ^= b; int c = __builtin_ctz(b); cur[bR] = c; self(self, rem, tk | b, d1 | (1u << (c + m - bR)), d2 | (1u << (c + bR))); }
+  };
+  dfs(dfs, (1u << n) - 1u, 0, 0, 0);
+  return res;
+}
+}
+
+Results solveHoles(int n, const std::vector<std::string>& grid) {
+  if (n <= 0 || n > 12 || static_cast<int>(grid.size()) < n) return {};
+  uint16_t allow[12]; Mask full = (1u << n) - 1u, colU = 0; int holes = 0, minP = n;
+  for (int r = 0; r < n; ++r) {
+    if (static_cast<int>(grid[r].size()) < n) return {};
+    Mask rm = 0;
+    for (int c = 0; c < n; ++c) if (grid[r][c] != 'H') rm |= 1u << c; else ++holes;
+    if (!rm) return {};
+    allow[r] = uint16_t(rm); colU |= rm;
+    int p = __builtin_popcount(rm); if (p < minP) minP = p;
+  }
+  if (colU != full) return {};
+  if (n <= 9 || minP <= 3 || holes * 4 >= n * n) return solveMRV(n, allow);
   switch (n) {
-    case 1: return grid[0][0] == 'H' ? std::vector<std::vector<int>>{} : std::vector<std::vector<int>>{{0}};
-    case 4: return HolesSolver<4>().run(grid);   case 5: return HolesSolver<5>().run(grid);
-    case 6: return HolesSolver<6>().run(grid);   case 7: return HolesSolver<7>().run(grid);
-    case 8: return HolesSolver<8>().run(grid);   case 9: return HolesSolver<9>().run(grid);
-    case 10: return HolesSolver<10>().run(grid); case 11: return HolesSolver<11>().run(grid);
-    case 12: return HolesSolver<12>().run(grid); default: return {};
+    case 10: return Holes4WayMitm<10>().run(allow);
+    case 11: return Holes4WayMitm<11>().run(allow);
+    case 12: return Holes4WayMitm<12>().run(allow);
+    default: return {};
   }
 }

@@ -273,7 +273,7 @@ struct LayoutInfo {
       segWord[s] = static_cast<uint8_t>(curW);
       segLo[s] = static_cast<uint8_t>(curB);
       for (int i = 0; i < len; ++i) cellPid[pCells[s][i]] = static_cast<int16_t>((curW << 6) | (curB++));
-      ++curB;  // 1-bit separator for SWAR alive count
+      ++curB;
     }
     nw = curW + 1;
     int8_t matchS[72]; uint8_t vis[72];
@@ -327,7 +327,7 @@ SolList runPacked(const LayoutInfo& L, const std::vector<std::string>& grid) {
   for (s.target = L.hi; s.target >= 1 && s.res.empty(); --s.target) s.dfs(st, s.target, 0);
   return std::move(s.res);
 }
-}  // namespace
+}
 
 SolList solveWalled(int n, const std::vector<std::string>& grid) {
   if (n <= 0 || static_cast<int>(grid.size()) < n) return {};
